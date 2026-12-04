@@ -1,3 +1,4 @@
+# Modified for Tsuzunowa Bridge: identify the fork and expose record document tools.
 from __future__ import annotations
 
 import json
@@ -26,7 +27,7 @@ def _json(data: Any) -> str:
 
 
 def create_mcp() -> MCPServer:
-    mcp = MCPServer(name="sci-colanode", version=__version__)
+    mcp = MCPServer(name="Tsuzunowa Bridge", version=__version__)
 
     @mcp.tool()
     async def colanode_list_workspaces() -> str:
@@ -107,6 +108,18 @@ def create_mcp() -> MCPServer:
         await ensure_sidecar()
         await get_sidecar().ensure_auth()
         return _json(await records.get_record(record_id))
+
+    @mcp.tool()
+    async def colanode_get_record_content(record_id: str) -> str:
+        """Read the record metadata and rich-text document."""
+        return _json(await records.get_record_content(record_id))
+
+    @mcp.tool()
+    async def colanode_update_record_content(
+        record_id: str, content: str | dict[str, Any]
+    ) -> str:
+        """Replace the entire record document. Include existing blocks to preserve them."""
+        return _json(await records.update_record_content(record_id, content))
 
     @mcp.tool()
     async def colanode_create_record(

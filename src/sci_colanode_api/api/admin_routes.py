@@ -1,8 +1,10 @@
+# Modified for Tsuzunowa Bridge: protect local setup and use the fork's MCP name.
 from __future__ import annotations
 
+from secrets import compare_digest
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from sci_colanode_api.accounts.admin_session import (
@@ -13,10 +15,17 @@ from sci_colanode_api.accounts.admin_session import (
 from sci_colanode_api.accounts.store import AccountRecord, get_store
 from sci_colanode_api.config import get_settings
 
-router = APIRouter(prefix="/api/admin")
+def _require_local_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in get_settings().local_origins:
+        raise HTTPException(status_code=403, detail="invalid_origin")
+
+
+router = APIRouter(prefix="/api/admin", dependencies=[Depends(_require_local_origin)])
 
 
 class BootstrapBody(BaseModel):
+    setup_secret: str = ""
     label: str = ""
     server_url: str
     email: str
@@ -99,6 +108,9 @@ async def admin_bootstrap(body: BootstrapBody, request: Request, response: Respo
     store = get_store()
     if store.bootstrapped():
         raise HTTPException(status_code=400, detail="already_bootstrapped")
+    secret = get_settings().bridge_secret.strip()
+    if len(secret) < 32 or not compare_digest(secret.encode(), body.setup_secret.encode()):
+        raise HTTPException(status_code=403, detail="invalid_setup_secret")
     if not body.server_url.strip() or not body.email.strip() or not body.password:
         raise HTTPException(status_code=400, detail="missing_fields")
     account = store.create_account(
@@ -254,7 +266,7 @@ def _mcp_snippet(api_key: str) -> dict[str, Any]:
     url = base + "/mcp/"
     return {
         "mcpServers": {
-            "sci-colanode": {
+            "tsuzunowa-bridge": {
                 "url": url,
                 "headers": {"Authorization": f"Bearer {api_key}"},
             }

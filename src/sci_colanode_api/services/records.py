@@ -1,7 +1,9 @@
+# Modified for Tsuzunowa Bridge: read and write record documents.
 from __future__ import annotations
 
 from typing import Any
 
+from sci_colanode_api.services import require_session
 from sci_colanode_api.services.databases import get_database_schema
 from sci_colanode_api.services.field_mapper import map_fields_input
 from sci_colanode_api.services.nodes import (
@@ -30,6 +32,31 @@ async def get_record(
     if node is None or node.get("type") != "record":
         raise LookupError(f"Record not found: {record_id}")
     return node
+
+
+async def get_record_content(record_id: str) -> dict[str, Any]:
+    client = get_sidecar()
+    try:
+        record = await get_record(record_id, client=client)
+        session = await require_session(client)
+        document = await client.query(
+            {"type": "document.get", "userId": session["userId"], "documentId": record_id}
+        )
+        return {"record": record, "document": document}
+    finally:
+        await client.aclose()
+
+
+async def update_record_content(record_id: str, content: str | dict[str, Any]) -> Any:
+    client = get_sidecar()
+    try:
+        await get_record(record_id, client=client)
+        session = await require_session(client)
+        return await client.set_document_content(
+            user_id=session["userId"], document_id=record_id, content=content
+        )
+    finally:
+        await client.aclose()
 
 
 async def create_record(
@@ -92,8 +119,6 @@ async def search_records(
     client: SidecarClient | None = None,
 ) -> list[dict[str, Any]]:
     client = client or get_sidecar()
-    from sci_colanode_api.services import require_session
-
     session = await require_session(client)
     payload: dict[str, Any] = {
         "type": "record.search",

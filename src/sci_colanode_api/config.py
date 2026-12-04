@@ -1,8 +1,11 @@
+# Modified for Tsuzunowa Bridge: validate the local HTTP origin.
 from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,7 +39,33 @@ class Settings(BaseSettings):
     bridge_port: int = 8786
     bridge_mode: str = "http"
     public_base_url: str = "http://127.0.0.1:8786"
-    mcp_dns_rebinding_protection: bool = False
+
+    @field_validator("public_base_url")
+    @classmethod
+    def validate_public_base_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"localhost", "127.0.0.1"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("PUBLIC_BASE_URL must be a local HTTP origin")
+        suffix = f":{parsed.port}" if parsed.port is not None else ""
+        return f"http://{parsed.hostname}{suffix}"
+
+    @property
+    def local_hosts(self) -> list[str]:
+        port = urlsplit(self.public_base_url).port
+        suffix = f":{port}" if port is not None else ""
+        return [f"localhost{suffix}", f"127.0.0.1{suffix}"]
+
+    @property
+    def local_origins(self) -> list[str]:
+        return [f"http://{host}" for host in self.local_hosts]
 
 
 @lru_cache

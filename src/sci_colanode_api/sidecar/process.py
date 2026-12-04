@@ -1,7 +1,9 @@
+# Modified for Tsuzunowa Bridge: manage only the sidecar process we start.
 from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -35,8 +37,10 @@ def _sidecar_env(settings: Settings) -> dict[str, str]:
 async def wait_healthy(settings: Settings, *, timeout: float = 60.0) -> None:
     deadline = asyncio.get_event_loop().time() + timeout
     url = settings.sidecar_url.rstrip("/") + "/health"
-    async with httpx.AsyncClient(timeout=2.0) as client:
+    async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
         while True:
+            if _process is not None and _process.poll() is not None:
+                raise RuntimeError(f'Sidecar exited with code {_process.returncode}')
             try:
                 response = await client.get(url)
                 if response.status_code == 200:
@@ -46,51 +50,6 @@ async def wait_healthy(settings: Settings, *, timeout: float = 60.0) -> None:
             if asyncio.get_event_loop().time() >= deadline:
                 raise TimeoutError(f"Sidecar did not become healthy at {url}")
             await asyncio.sleep(0.5)
-
-
-def _kill_port(port: int) -> None:
-    """Best-effort: stop whatever is listening on the sidecar port (Windows/Unix)."""
-    if sys.platform == "win32":
-        try:
-            out = subprocess.check_output(
-                ["netstat", "-ano"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            pids: set[str] = set()
-            needle = f":{port}"
-            for line in out.splitlines():
-                if "LISTENING" not in line.upper() or needle not in line:
-                    continue
-                parts = line.split()
-                if parts:
-                    pids.add(parts[-1])
-            for pid in pids:
-                if pid.isdigit() and pid != "0":
-                    subprocess.run(
-                        ["taskkill", "/PID", pid, "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
-        except Exception:
-            pass
-    else:
-        try:
-            out = subprocess.check_output(
-                ["lsof", "-ti", f":{port}"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            for pid in out.split():
-                subprocess.run(
-                    ["kill", "-9", pid],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-        except Exception:
-            pass
 
 
 async def ensure_sidecar(
@@ -103,40 +62,31 @@ async def ensure_sidecar(
 
     if restart:
         stop_sidecar()
-        _kill_port(settings.sidecar_port)
-        await asyncio.sleep(0.5)
-    else:
-        try:
-            await wait_healthy(settings, timeout=2.0)
-            return
-        except Exception:
-            pass
+
+    if _process is not None and _process.poll() is None:
+        await wait_healthy(settings)
+        return
 
     if not settings.sidecar_auto_start:
-        raise RuntimeError(
-            f"Sidecar not reachable at {settings.sidecar_url} and SIDECAR_AUTO_START=false"
-        )
+        await wait_healthy(settings, timeout=2.0)
+        return
 
     sidecar_dir = Path(settings.sidecar_dir)
     entry = sidecar_dir / "src" / "index.ts"
     if not entry.exists():
         raise FileNotFoundError(f"Sidecar entry not found: {entry}")
 
-    # Free the port if a stale process is holding it
-    try:
-        await wait_healthy(settings, timeout=0.5)
-        _kill_port(settings.sidecar_port)
-        await asyncio.sleep(0.5)
-    except Exception:
-        pass
+    with socket.socket() as check:
+        try:
+            check.bind((settings.sidecar_host, settings.sidecar_port))
+        except OSError as exc:
+            raise RuntimeError(f"Sidecar cannot bind {settings.sidecar_url}") from exc
 
-    npx = "npx.cmd" if sys.platform == "win32" else "npx"
     _process = subprocess.Popen(
-        [npx, "tsx", str(entry)],
+        ["node", "--import", "tsx", str(entry)],
         cwd=str(sidecar_dir),
         env=_sidecar_env(settings),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stdout=sys.stderr,
         text=True,
     )
     try:
@@ -155,4 +105,5 @@ def stop_sidecar() -> None:
                 _process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 _process.kill()
+                _process.wait()
         _process = None

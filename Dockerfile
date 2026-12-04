@@ -1,9 +1,11 @@
 # syntax=docker/dockerfile:1
+# Modified for Tsuzunowa Bridge: local transport defaults and branding.
 
 FROM alpine/git:latest AS vendor
 WORKDIR /src
 RUN git clone --depth 1 --branch v0.4.7 --filter=blob:none --sparse https://github.com/colanode/colanode.git colanode \
   && cd colanode \
+  && test "$(git rev-parse HEAD)" = d649523637f0f059c936418488165d4a689da27c \
   && git sparse-checkout set packages/client packages/core packages/crdt assets
 
 FROM python:3.12-bookworm
@@ -16,8 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SIDECAR_URL=http://127.0.0.1:3921 \
     SIDECAR_AUTO_START=true \
     BRIDGE_HOST=0.0.0.0 \
-    BRIDGE_PORT=8786 \
-    MCP_DNS_REBINDING_PROTECTION=false
+    BRIDGE_PORT=8786
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends curl ca-certificates \
@@ -47,6 +48,6 @@ VOLUME ["/data"]
 EXPOSE 8786
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8786/ | grep -q sci-colanode-api || exit 1
+  CMD curl -fsS http://127.0.0.1:8786/ | grep -q tsuzunowa-bridge || exit 1
 
 CMD ["python", "-m", "sci_colanode_api.main"]

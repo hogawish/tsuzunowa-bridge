@@ -1,3 +1,4 @@
+# Modified for Tsuzunowa Bridge: expose record document routes.
 from __future__ import annotations
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
@@ -41,6 +42,10 @@ class CreateRecordBody(BaseModel):
 class UpdateRecordBody(BaseModel):
     name: str | None = None
     fields: dict[str, Any] | None = None
+
+
+class RecordContentBody(BaseModel):
+    content: str | dict[str, Any]
 
 
 class CreatePageBody(BaseModel):
@@ -149,7 +154,7 @@ async def health() -> dict[str, Any]:
         payload = await get_sidecar().health()
     except Exception as exc:
         raise _http_error(exc) from exc
-    return {"ok": True, "account_id": account.id, "sidecar": payload}
+    return {"ok": True, "account_id": account.id, "sidecar": {"ok": payload.get("ok") is True}}
 
 
 @router.get("/workspaces")
@@ -282,6 +287,22 @@ async def api_update_record(record_id: str, body: UpdateRecordBody) -> dict[str,
     try:
         await _auth()
         return await records.update_record(record_id, name=body.name, fields=body.fields)
+    except Exception as exc:
+        raise _http_error(exc) from exc
+
+
+@router.get("/records/{record_id}/content")
+async def api_get_record_content(record_id: str) -> dict[str, Any]:
+    try:
+        return await records.get_record_content(record_id)
+    except Exception as exc:
+        raise _http_error(exc) from exc
+
+
+@router.put("/records/{record_id}/content")
+async def api_update_record_content(record_id: str, body: RecordContentBody) -> Any:
+    try:
+        return await records.update_record_content(record_id, body.content)
     except Exception as exc:
         raise _http_error(exc) from exc
 

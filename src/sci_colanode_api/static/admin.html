@@ -1,9 +1,10 @@
 <!DOCTYPE html>
+<!-- Modified for Tsuzunowa Bridge: local setup, fork identity, and safe key label rendering. -->
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SCI Colanode Bridge</title>
+  <title>Tsuzunowa Bridge</title>
   <style>
     :root { color-scheme: light; --bg:#f6f4ef; --fg:#1c1b19; --muted:#5c574e; --line:#d9d3c7; --accent:#0f5c4c; --card:#fff; --danger:#8b1e1e; }
     * { box-sizing: border-box; }
@@ -31,7 +32,7 @@
 </head>
 <body>
 <main>
-  <h1>SCI Colanode Bridge</h1>
+  <h1>Tsuzunowa Bridge</h1>
   <p class="meta" id="baseUrl"></p>
 
   <section id="view-loading" class="card">Loading…</section>
@@ -42,13 +43,15 @@
     <label>Label</label>
     <input id="b_label" placeholder="My Colanode" />
     <label>Colanode server URL (config)</label>
-    <input id="b_server" placeholder="https://host/apiclient/v1/config" required />
+    <input id="b_server" placeholder="https://your-tsuzunowa-server/config" required />
     <label>Email</label>
     <input id="b_email" type="email" required />
     <label>Password</label>
     <input id="b_password" type="password" required />
     <label>Workspace ID (optional)</label>
     <input id="b_workspace" />
+    <label for="b_setup_secret">Bridge setup secret (BRIDGE_SECRET)</label>
+    <input id="b_setup_secret" type="password" autocomplete="off" required />
     <button id="b_submit">Create master account</button>
     <div class="err" id="b_err"></div>
     <div class="ok" id="b_ok"></div>
@@ -170,7 +173,9 @@ function selectAccount(id) {
   ul.innerHTML = "";
   (acc.api_keys || []).forEach(k => {
     const li = document.createElement("li");
-    li.innerHTML = `<code>${k.prefix}…</code> ${k.name || ""} `;
+    const prefix = document.createElement("code");
+    prefix.textContent = `${k.prefix}…`;
+    li.append(prefix, ` ${k.name || ""} `);
     const del = document.createElement("button");
     del.className = "danger";
     del.textContent = "Revoke";
@@ -215,6 +220,7 @@ $("b_submit").onclick = async () => {
     const data = await api("/api/admin/bootstrap", {
       method: "POST",
       body: JSON.stringify({
+        setup_secret: $("b_setup_secret").value,
         label: $("b_label").value,
         server_url: $("b_server").value,
         email: $("b_email").value,
@@ -222,6 +228,7 @@ $("b_submit").onclick = async () => {
         workspace_id: $("b_workspace").value || null,
       }),
     });
+    $("b_setup_secret").value = "";
     $("b_ok").textContent = "Master created. API key (copy now):\n" + data.api_key;
     $("mcp_box") && ($("mcp_box").textContent = JSON.stringify(data.mcp_snippet, null, 2));
     await refreshAccounts(data.account.id);

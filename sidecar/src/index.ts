@@ -1,10 +1,12 @@
+// Modified for Tsuzunowa Bridge: restrict internal HTTP and report document permission errors.
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
-import { generateFractionalIndex, generateId, IdType } from '@colanode/core';
+import { fetchNodeTree } from '@colanode/client/lib/utils';
+import { generateFractionalIndex, generateId, getNodeModel, IdType } from '@colanode/core';
 
 import {
   configurePool,
@@ -42,7 +44,17 @@ type RpcBody = {
   input?: Record<string, unknown>;
 };
 
+if (HOST !== '127.0.0.1') {
+  throw new Error('The internal sidecar must bind to 127.0.0.1');
+}
+
 const app = new Hono();
+app.use('*', async (c, next) => {
+  if (c.req.header('host') !== '127.0.0.1:' + PORT || c.req.header('origin') !== undefined) {
+    return c.json({ ok: false, error: { code: 'local_sidecar_only' } }, 403);
+  }
+  await next();
+});
 
 app.get('/health', (c) => {
   return c.json({
@@ -223,6 +235,33 @@ app.post('/rpc', async (c) => {
           400
         );
       }
+      const workspace = colanode.getWorkspace(userId);
+      const tree = workspace ? await fetchNodeTree(workspace.database, documentId) : null;
+      const node = tree?.at(-1);
+      if (!workspace || !node || !tree) {
+        return c.json({
+          ok: false,
+          error: { code: 'document_not_found', message: 'Document not found' },
+        }, 404);
+      }
+      const model = getNodeModel(node.type);
+      const canEdit = model.canUpdateDocument({
+        user: {
+          id: workspace.userId,
+          role: workspace.role,
+          accountId: workspace.accountId,
+          workspaceId: workspace.workspaceId,
+        },
+        node,
+        tree,
+      });
+      if (!canEdit) {
+        return c.json({
+          ok: false,
+          error: { code: 'document_forbidden', message: 'The connected user cannot edit this document' },
+        }, 403);
+      }
+      // The normal document mutation also checks permissions before applying the update.
       const result = await setDocumentContent({
         bridgeAccountId,
         userId,

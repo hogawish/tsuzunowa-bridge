@@ -1,11 +1,12 @@
+# Modified for Tsuzunowa Bridge: fork version and a tested MCP SDK series.
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
 name = "sci-colanode-api"
-version = "0.0.1"
-description = "SCI Marketing internal Colanode MCP/REST bridge (Python + Node sidecar)"
+version = "0.1.0a1"
+description = "Tsuzunowa Bridge for REST and MCP (Python + Node sidecar)"
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,7 +17,7 @@ dependencies = [
   "pydantic>=2.10.0",
   "pydantic-settings>=2.7.0",
   "python-dotenv>=1.0.0",
-  "mcp>=1.6.0",
+  "mcp==2.3.0",
   "bcrypt>=4.1.0",
   "cryptography>=42.0.0",
   "python-multipart>=0.0.9",

@@ -1,3 +1,4 @@
+# Modified for Tsuzunowa Bridge: keep internal sidecar requests off system proxies.
 from __future__ import annotations
 
 from typing import Any
@@ -28,6 +29,7 @@ class SidecarClient:
         self._client = httpx.AsyncClient(
             base_url=self.settings.sidecar_url.rstrip("/"),
             timeout=httpx.Timeout(120.0, connect=30.0),
+            trust_env=False,
         )
 
     async def aclose(self) -> None:

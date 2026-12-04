@@ -1,3 +1,4 @@
+# Modified for Tsuzunowa Bridge: test the local first-run setup.
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,9 +12,10 @@ from sci_colanode_api.config import get_settings
 
 
 def test_admin_bootstrap_login_keys(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("BRIDGE_SECRET", "unit-test-secret-value-32chars!!")
+    setup_secret = "synthetic-test-secret-" * 2
+    monkeypatch.setenv("BRIDGE_SECRET", setup_secret)
     monkeypatch.setenv("COLANODE_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://bridge.example.com")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8786")
     get_settings.cache_clear()
     reset_store_singleton()
 
@@ -25,21 +27,22 @@ def test_admin_bootstrap_login_keys(tmp_path: Path, monkeypatch) -> None:
     assert st.status_code == 200
     assert st.json()["bootstrapped"] is False
 
-    boot = client.post(
-        "/api/admin/bootstrap",
-        json={
-            "label": "Master",
-            "server_url": "https://colanode.example/config",
-            "email": "master@example.com",
-            "password": "secret123",
-        },
-    )
+    payload = {
+        "label": "Master",
+        "server_url": "https://colanode.example/config",
+        "email": "master@example.com",
+        "password": "secret123",
+    }
+    path = "/api/admin/bootstrap"
+    assert client.post(path, json=payload).status_code == 403
+    payload["setup_secret"] = setup_secret
+    assert client.post(path, json=payload, headers={"Origin": "http://other.invalid"}).status_code == 403
+    boot = client.post(path, json=payload, headers={"Origin": "http://127.0.0.1:8786"})
     assert boot.status_code == 200, boot.text
     body = boot.json()
     assert body["account"]["is_master"] is True
     assert body["api_key"].startswith("sc_mcp_")
-    assert "sci-colanode" in body["mcp_snippet"]["mcpServers"]
-    assert body["mcp_snippet"]["mcpServers"]["sci-colanode"]["url"].endswith("/mcp/")
+    assert body["mcp_snippet"]["mcpServers"]["tsuzunowa-bridge"]["url"] == "http://127.0.0.1:8786/mcp/"
 
     denied = client.post(
         "/api/admin/bootstrap",

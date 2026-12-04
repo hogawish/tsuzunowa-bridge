@@ -1,3 +1,4 @@
+# Modified for Tsuzunowa Bridge: local-only HTTP transport and fork identity.
 from __future__ import annotations
 
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -6,9 +7,11 @@ from typing import AsyncIterator
 
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from sci_colanode_api.api.admin_routes import router as admin_router
 from sci_colanode_api.api.middleware import AccountAuthMiddleware
@@ -26,7 +29,9 @@ def create_app() -> FastAPI:
     mcp = create_mcp()
 
     transport_security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=settings.mcp_dns_rebinding_protection,
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=settings.local_hosts,
+        allowed_origins=settings.local_origins,
     )
     mcp_asgi = mcp.streamable_http_app(
         streamable_http_path="/",
@@ -47,21 +52,30 @@ def create_app() -> FastAPI:
                 stop_sidecar()
 
     app = FastAPI(
-        title="SCI Colanode Bridge",
+        title="Tsuzunowa Bridge",
         version=__version__,
         lifespan=lifespan,
     )
     # Pure ASGI middleware (preserves ContextVar into MCP tool tasks)
     app.add_middleware(AccountAuthMiddleware)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
     app.include_router(router)
     app.include_router(admin_router)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.mount("/mcp", mcp_asgi)
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request, exc: RequestValidationError) -> JSONResponse:
+        errors = [
+            {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+            for error in exc.errors()
+        ]
+        return JSONResponse({"detail": errors}, status_code=422)
+
     @app.get("/")
     async def root() -> dict[str, str]:
         return {
-            "service": "sci-colanode-api",
+            "service": "tsuzunowa-bridge",
             "rest": "/v1",
             "mcp": "/mcp/",
             "admin": "/admin",
@@ -89,6 +103,7 @@ def run() -> None:
         host=settings.bridge_host,
         port=settings.bridge_port,
         reload=False,
+        proxy_headers=False,
     )
 
 
