@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sci-colanode-api"
-version = "0.1.0a1"
+version = "0.1.0a2"
 description = "Tsuzunowa Bridge for REST and MCP (Python + Node sidecar)"
 license = "Apache-2.0"
 readme = "README.md"
