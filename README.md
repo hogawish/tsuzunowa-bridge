@@ -43,7 +43,9 @@ For Streamable HTTP MCP, use the URL from Admin, including the trailing slash:
 }
 ```
 
-The `colanode_` tool names and `sc_mcp_` key prefix are kept for existing clients. Use `colanode_get_record_content` or `GET /v1/records/{record_id}/content` to read a record body. Use `colanode_update_record_content` or `PUT /v1/records/{record_id}/content` with `{"content": ...}` to replace it. To preserve attachments and other blocks, start with the full `document.content` object returned by GET and keep the blocks you want. A plain string replaces the body with one paragraph. Body replacement does not change the record`s name or database fields. Allow time for sidecar sync and open the record in Tsuzunowa to confirm server persistence before relying on a write.
+The `colanode_` tool names and `sc_mcp_` key prefix are kept for existing clients. Use `colanode_get_record_content` or `GET /v1/records/{record_id}/content` to read a record body. Use `colanode_update_record_content` or `PUT /v1/records/{record_id}/content` with `{"content": ...}` to replace it. To preserve attachments and other blocks, start with the full `document.content` object returned by GET and keep the blocks you want. A plain string replaces the body with one paragraph. Body replacement preserves the record name and database fields. Allow time for sidecar sync and open the record in Tsuzunowa to confirm server persistence before relying on a write.
+
+The Notion migration runner uses `GET /v1/migration/capabilities` to check for database support and `POST /v1/migration/nodes/{node_id}` to create database, record and view nodes with stable destination IDs. The destination Workspace and user must match the authenticated sidecar session. Creation uses the usual Tsuzunowa permissions. An existing ID returns a conflict so the runner can read it back before resuming.
 
 Files use the existing TUS upload path. Keep the Bridge running until uploads finish. Search depends on the sidecar`s index and may need time after a first login.
 

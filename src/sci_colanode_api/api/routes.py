@@ -1,12 +1,16 @@
 # Modified for Tsuzunowa Bridge: expose record document routes.
 from __future__ import annotations
 
+from contextlib import aclosing
+import re
+from typing import Any, Literal
+
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
-from typing import Any
 
 from sci_colanode_api.accounts.context import require_current_account
+from sci_colanode_api.services import require_session
 from sci_colanode_api.services import (
     chat,
     databases,
@@ -93,6 +97,15 @@ class UpdateFieldBody(BaseModel):
 class CreateViewBody(BaseModel):
     name: str
     layout: str = "table"
+
+
+class CreateMigrationNodeBody(BaseModel):
+    workspace_id: str
+    user_id: str
+    kind: Literal["database", "record", "database_view"]
+    parent_id: str
+    name: str
+    settings: dict[str, Any]
 
 
 class CreateChannelBody(BaseModel):
@@ -464,6 +477,61 @@ async def api_create_view(database_id: str, body: CreateViewBody) -> dict[str, A
     try:
         await _auth()
         return await databases.create_view(database_id, body.name, layout=body.layout)
+    except Exception as exc:
+        raise _http_error(exc) from exc
+
+
+@router.get("/migration/capabilities")
+async def api_migration_capabilities() -> dict[str, int]:
+    try:
+        await _auth()
+        return {"database_nodes": 1}
+    except Exception as exc:
+        raise _http_error(exc) from exc
+
+
+@router.post("/migration/nodes/{node_id}")
+async def api_create_migration_node(
+    node_id: str, body: CreateMigrationNodeBody
+) -> dict[str, Any]:
+    """Use the bound user's normal node permissions for an import with stable IDs."""
+    try:
+        await _auth()
+        async with aclosing(get_sidecar()) as client:
+            session = await require_session(client)
+            if (
+                session.get("workspaceId") != body.workspace_id
+                or session.get("userId") != body.user_id
+            ):
+                raise HTTPException(status_code=409, detail="Migration workspace changed")
+            suffix, parents, allowed = {
+                "database": ("db", {"page", "space"}, {"fields", "nameField"}),
+                "record": ("rc", {"database"}, {"fields"}),
+                "database_view": (
+                    "dv", {"database"},
+                    {"layout", "index", "fields", "filters", "sorts", "groupBy", "nameWidth"},
+                ),
+            }[body.kind]
+            if (not re.fullmatch(r"0[0-9a-f]{25}" + suffix, node_id)
+                    or not re.fullmatch(r"[0-9a-z]{26}(?:db|pg|sp)", body.parent_id)
+                    or body.settings.keys() - allowed):
+                raise ValueError("Invalid migration node ID or settings")
+            parent = await nodes.get_node(body.parent_id, client=client)
+            if parent is None or parent.get("type") not in parents:
+                raise LookupError("Migration parent is unavailable or has the wrong type")
+            if await nodes.get_node(node_id, client=client) is not None:
+                raise HTTPException(status_code=409, detail="Migration node already exists")
+            attrs = {
+                **body.settings,
+                "type": body.kind,
+                "name": body.name,
+                "parentId": body.parent_id,
+            }
+            if body.kind == "record":
+                attrs["databaseId"] = body.parent_id
+            return await nodes.create_node(node_id=node_id, attributes=attrs, client=client)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise _http_error(exc) from exc
 
