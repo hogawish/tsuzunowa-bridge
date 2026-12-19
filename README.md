@@ -1,10 +1,10 @@
 # Tsuzunowa Bridge
 
-Tsuzunowa Bridge gives scripts and MCP clients access to a self-hosted [Tsuzunowa](https://github.com/hogawish/tsuzunowa) instance. It runs separately from the app. Use the Bridge's local admin page to connect a Tsuzunowa account and get a key for REST or MCP.
+Tsuzunowa Bridge gives scripts and MCP clients access to a self-hosted [Tsuzunowa](https://github.com/hogawish/tsuzunowa) instance. It runs separately from the app. This alpha is distributed as a source preview.
 
-The first release is a local, source-only preview. It covers the existing REST and MCP tools, file transfers, and reading and replacing the body of a database record. The Bridge's admin page handles accounts and keys. Setup inside the Tsuzunowa app is planned separately.
+For account-based REST and MCP access, file transfers, and record body reads and replacements, use the legacy transport and local Bridge administration page. With a compatible Tsuzunowa server, the [server-authorized Agent transport](#server-authorized-agent-keys-new-tsuzunowa-servers) also accepts scoped keys issued in Tsuzunowa Account settings and managed by the server.
 
-## Build and run
+## Build and run the legacy transport
 
 Install Docker with Compose v2. From the checked-out Bridge source, generate and save a unique secret before the first start:
 
