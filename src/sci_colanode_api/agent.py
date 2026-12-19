@@ -464,7 +464,7 @@ def create_agent_mcp() -> MCPServer:
 
     @mcp.tool()
     async def tsuzunowa_manage_list_membership_spaces(workspace_id: str) -> str:
-        """List Space membership metadata under an explicit membership delegation."""
+        """List membership metadata for Spaces where this manager is a direct admin or has an explicit Space management grant."""
         return await result(membership_spaces(workspace_id))
 
     @mcp.tool()

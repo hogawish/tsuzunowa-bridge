@@ -116,7 +116,7 @@ roles. The account verification mode, including manual approval, governs
 invited accounts. Content access and access-key administration require their
 respective separate keys. Revoking the membership delegation takes effect on
 the next request.
-Private Space membership metadata and changes require direct Space-admin access
+Space membership metadata and changes require direct Space-admin access
 or an explicit selection by the server operator. Removing and rejoining a
 Workspace membership does not revive its old scoped content or management
 credentials. A server operator must renew a membership delegation before the
