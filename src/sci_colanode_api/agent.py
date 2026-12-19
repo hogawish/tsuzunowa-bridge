@@ -1,0 +1,408 @@
+"""Server-authorized Agent API transport. The scoped bearer never reaches the sidecar."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from contextvars import ContextVar
+from typing import Literal
+
+import httpx
+from fastapi import APIRouter, HTTPException, Response
+from fastapi.responses import StreamingResponse
+from mcp.server.mcpserver import MCPServer
+from pydantic import BaseModel, Field
+
+from sci_colanode_api import __version__
+from sci_colanode_api.config import get_settings
+
+_agent_token: ContextVar[str | None] = ContextVar("tsuzunowa_agent_token", default=None)
+_token_pattern = re.compile(r"Bearer tzn_(?:agent|manage)_[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}")
+_id_pattern = re.compile(r"[a-z0-9]{28}")
+router = APIRouter(prefix="/agent/v1")
+
+
+class AgentAuthMiddleware:
+    """Bind the request's bearer to the dedicated REST/MCP transport."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        is_agent = path.startswith("/agent/v1/") or path in {"/agent/mcp", "/agent/mcp/"}
+        if scope["type"] != "http" or not is_agent:
+            await self.app(scope, receive, send)
+            return
+        auth = dict(scope.get("headers", [])).get(b"authorization", b"").decode("latin-1")
+        if not _token_pattern.fullmatch(auth):
+            response = Response(status_code=401, headers={"Cache-Control": "private, no-store"})
+            await response(scope, receive, send)
+            return
+        token = _agent_token.set(auth)
+        async def private_send(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                message = {**message, "headers": headers + [(b"cache-control", b"private, no-store")]}
+            await send(message)
+        try:
+            await self.app(scope, receive, private_send)
+        finally:
+            _agent_token.reset(token)
+
+
+def _id(value: str) -> str:
+    if not _id_pattern.fullmatch(value):
+        raise HTTPException(400, "Invalid Tsuzunowa ID")
+    return value
+
+
+def _client_and_url(path: str):
+    authorization = _agent_token.get()
+    server_url = get_settings().agent_server_url
+    if not authorization:
+        raise HTTPException(401, "Agent bearer required")
+    if not server_url:
+        raise HTTPException(503, "Scoped Agent server is not configured")
+    return httpx.AsyncClient(follow_redirects=False, timeout=30, trust_env=False), server_url + "/agent/v1" + path, {"Authorization": authorization}
+
+def _check_status(status: int) -> None:
+    if 200 <= status < 300:
+        return
+    if status not in {400, 401, 403, 404, 409, 413, 422, 429}:
+        status = 502
+    raise HTTPException(status, "Agent server rejected the operation")
+
+
+async def server_request(method: str, path: str, *, body=None, params=None, binary=False):
+    client, url, headers = _client_and_url(path)
+    try:
+        async with client:
+            if binary:
+                async with client.stream(method, url, headers=headers, params=params) as upstream:
+                    _check_status(upstream.status_code)
+                    data = bytearray()
+                    async for chunk in upstream.aiter_bytes():
+                        if len(data) + len(chunk) > 5 * 1024 * 1024:
+                            raise HTTPException(413, "File exceeds the MCP response size limit")
+                        data.extend(chunk)
+                    return bytes(data)
+            result = await client.request(method, url, headers=headers, json=body, params=params)
+            _check_status(result.status_code)
+            return {} if result.status_code == 204 else result.json()
+    except httpx.HTTPError:
+        raise HTTPException(502, "Agent server unavailable") from None
+
+
+class AppendBody(BaseModel):
+    expectedRevision: str | None
+    text: str
+
+
+class SearchBody(BaseModel):
+    q: str
+    after: str | None = None
+
+
+def _workspace(workspace_id: str) -> str:
+    return "/workspaces/" + _id(workspace_id)
+
+
+def _node(workspace_id: str, node_id: str) -> str:
+    return _workspace(workspace_id) + "/nodes/" + _id(node_id)
+
+
+@router.get("/session")
+async def session():
+    return await server_request("GET", "/session")
+
+
+@router.get("/workspaces/{workspace_id}/spaces")
+async def spaces(workspace_id: str):
+    return await server_request("GET", _workspace(workspace_id) + "/spaces")
+
+
+@router.get("/workspaces/{workspace_id}/nodes/{node_id}")
+async def node(workspace_id: str, node_id: str):
+    return await server_request("GET", _node(workspace_id, node_id))
+
+
+@router.get("/workspaces/{workspace_id}/nodes/{node_id}/children")
+async def children(workspace_id: str, node_id: str, after: str | None = None):
+    return await server_request("GET", _node(workspace_id, node_id) + "/children",
+                                params={"after": _id(after)} if after else None)
+
+
+@router.get("/workspaces/{workspace_id}/nodes/{node_id}/body")
+async def read_body(workspace_id: str, node_id: str):
+    return await server_request("GET", _node(workspace_id, node_id) + "/body")
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/body/append")
+async def append_body(workspace_id: str, node_id: str, body: AppendBody):
+    return await server_request("POST", _node(workspace_id, node_id) + "/body/append",
+                                body=body.model_dump())
+
+
+@router.post("/workspaces/{workspace_id}/search")
+async def search(workspace_id: str, body: SearchBody):
+    return await server_request("POST", _workspace(workspace_id) + "/search",
+                                body=body.model_dump(exclude_none=True))
+
+
+@router.get("/workspaces/{workspace_id}/files/{file_id}")
+async def download(workspace_id: str, file_id: str):
+    client, url, headers = _client_and_url(_workspace(workspace_id) + "/files/" + _id(file_id))
+    try:
+        upstream = await client.send(client.build_request("GET", url, headers=headers), stream=True)
+    except httpx.HTTPError:
+        await client.aclose()
+        raise HTTPException(502, "Agent server unavailable") from None
+    if not upstream.is_success:
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(404 if upstream.status_code == 404 else 403, "Agent file unavailable")
+
+    async def stream():
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+    return StreamingResponse(stream(), media_type="application/octet-stream")
+
+class RecordInput(BaseModel):
+    expectedRevision: str
+    name: str | None = None
+    fields: dict[str, str | None] = Field(default_factory=dict)
+
+
+@router.patch("/workspaces/{workspace_id}/nodes/{node_id}/record")
+async def update_record(workspace_id: str, node_id: str, body: RecordInput):
+    return await server_request("PATCH", _node(workspace_id, node_id) + "/record", body=body.model_dump(exclude_none=True))
+
+
+class ManagedKeyInput(BaseModel):
+    name: str
+    scopes: dict[str, Literal["read", "write"]]
+    expiresAt: str
+
+
+class IssueManagedKeyInput(ManagedKeyInput):
+    accountId: str
+
+
+class MemberRole(BaseModel):
+    role: Literal["admin", "collaborator", "guest", "none"]
+
+
+class SpaceRole(BaseModel):
+    role: Literal["admin", "editor", "collaborator", "viewer"] | None
+
+
+def _key_id(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f-]{36}", value):
+        raise HTTPException(400, "Invalid key ID")
+    return value
+
+
+def _admin(workspace_id: str) -> str:
+    return "/administration" + _workspace(workspace_id)
+
+
+@router.get("/administration/workspaces")
+async def admin_workspaces():
+    return await server_request("GET", "/administration/workspaces")
+
+
+@router.get("/administration/workspaces/{workspace_id}/users")
+async def admin_users(workspace_id: str):
+    return await server_request("GET", _admin(workspace_id) + "/users")
+
+
+@router.get("/administration/workspaces/{workspace_id}/keys")
+async def admin_keys(workspace_id: str):
+    return await server_request("GET", _admin(workspace_id) + "/keys")
+
+
+@router.post("/administration/workspaces/{workspace_id}/keys")
+async def admin_issue_key(workspace_id: str, body: IssueManagedKeyInput):
+    return await server_request("POST", _admin(workspace_id) + "/keys", body=body.model_dump())
+
+
+@router.patch("/administration/workspaces/{workspace_id}/keys/{key_id}")
+async def admin_update_key(workspace_id: str, key_id: str, body: ManagedKeyInput):
+    return await server_request("PATCH", _admin(workspace_id) + "/keys/" + _key_id(key_id), body=body.model_dump())
+
+
+@router.delete("/administration/workspaces/{workspace_id}/keys/{key_id}")
+async def admin_revoke_key(workspace_id: str, key_id: str):
+    return await server_request("DELETE", _admin(workspace_id) + "/keys/" + _key_id(key_id))
+
+
+@router.patch("/administration/workspaces/{workspace_id}/users/{user_id}/role")
+async def admin_member_role(workspace_id: str, user_id: str, body: MemberRole):
+    return await server_request("PATCH", _admin(workspace_id) + "/users/" + _id(user_id) + "/role", body=body.model_dump())
+
+
+@router.patch("/administration/workspaces/{workspace_id}/spaces/{space_id}/members/{user_id}")
+async def admin_space_role(workspace_id: str, space_id: str, user_id: str, body: SpaceRole):
+    return await server_request("PATCH", _admin(workspace_id) + "/spaces/" + _id(space_id) + "/members/" + _id(user_id), body=body.model_dump())
+
+
+@router.get("/administration/workspaces/{workspace_id}/management-keys")
+async def admin_management_keys(workspace_id: str):
+    return await server_request("GET", _admin(workspace_id) + "/management-keys")
+
+
+@router.delete("/administration/workspaces/{workspace_id}/management-keys/{key_id}")
+async def admin_revoke_management_key(workspace_id: str, key_id: str):
+    return await server_request("DELETE", _admin(workspace_id) + "/management-keys/" + _key_id(key_id))
+
+
+
+@router.get("/administration/management-keys")
+async def admin_global_management_keys():
+    return await server_request("GET", "/administration/management-keys")
+
+
+@router.delete("/administration/management-keys/{key_id}")
+async def admin_revoke_global_management_key(key_id: str):
+    return await server_request("DELETE", "/administration/management-keys/" + _key_id(key_id))
+
+
+def create_agent_mcp() -> MCPServer:
+    mcp = MCPServer(name="Tsuzunowa Agent API", version=__version__)
+
+    async def result(operation) -> str:
+        try:
+            value = await operation
+        except HTTPException as exc:
+            raise ValueError(f"Agent operation denied or unavailable ({exc.status_code})") from None
+        return json.dumps(value, ensure_ascii=False)
+
+    @mcp.tool()
+    async def tsuzunowa_agent_session() -> str:
+        """Resolve the server-verified Workspace and account of the current key."""
+        return await result(session())
+
+    @mcp.tool()
+    async def tsuzunowa_agent_list_spaces(workspace_id: str) -> str:
+        """List currently authorized spaces for this key."""
+        return await result(spaces(workspace_id))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_get_node(workspace_id: str, node_id: str) -> str:
+        """Read one node's metadata."""
+        return await result(node(workspace_id, node_id))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_list_children(workspace_id: str, node_id: str, after: str | None = None) -> str:
+        """Read a page of children. Each target is authorized on the server."""
+        return await result(children(workspace_id, node_id, after))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_get_body(workspace_id: str, node_id: str) -> str:
+        """Read a Page or Record body and its revision from the server."""
+        return await result(read_body(workspace_id, node_id))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_append_text(
+        workspace_id: str, node_id: str, text: str, expected_revision: str | None
+    ) -> str:
+        """Append text to a Page or Record at its observed revision."""
+        return await result(append_body(workspace_id, node_id,
+                                       AppendBody(expectedRevision=expected_revision, text=text)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_search(workspace_id: str, q: str, after: str | None = None) -> str:
+        """Search authorized Page and Record content."""
+        return await result(search(workspace_id, SearchBody(q=q, after=after)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_download_file(workspace_id: str, file_id: str) -> str:
+        """Download a file as base64. Use the REST download endpoint for large files."""
+        try:
+            data = await server_request("GET", _workspace(workspace_id) + "/files/" + _id(file_id),
+                                        binary=True)
+        except HTTPException as exc:
+            raise ValueError(f"Agent file operation denied or unavailable ({exc.status_code})") from None
+        return json.dumps({"data": base64.b64encode(data).decode("ascii")})
+
+    @mcp.tool()
+    async def tsuzunowa_manage_list_workspaces() -> str:
+        """List Workspace metadata using a server-level management key."""
+        return await result(admin_workspaces())
+
+    @mcp.tool()
+    async def tsuzunowa_manage_list_users(workspace_id: str) -> str:
+        """List Workspace membership metadata."""
+        return await result(admin_users(workspace_id))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_list_keys(workspace_id: str) -> str:
+        """List Agent key metadata for the managed Workspace. Secrets are absent."""
+        return await result(admin_keys(workspace_id))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_issue_key(
+        workspace_id: str, account_id: str, name: str,
+        scopes: dict[str, Literal["read", "write"]], expires_at: str,
+    ) -> str:
+        """Create a pending content key for a target account. Only that account can claim its secret."""
+        return await result(admin_issue_key(workspace_id, IssueManagedKeyInput(
+            name=name, scopes=scopes, expiresAt=expires_at, accountId=account_id)))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_update_key(
+        workspace_id: str, key_id: str, name: str,
+        scopes: dict[str, Literal["read", "write"]], expires_at: str,
+    ) -> str:
+        """Update an existing content key's allowed scopes and expiration."""
+        return await result(admin_update_key(workspace_id, key_id, ManagedKeyInput(
+            name=name, scopes=scopes, expiresAt=expires_at)))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_revoke_key(workspace_id: str, key_id: str) -> str:
+        """Permanently revoke a content key."""
+        return await result(admin_revoke_key(workspace_id, key_id))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_set_member_role(workspace_id: str, user_id: str, role: Literal["admin", "collaborator", "guest", "none"]) -> str:
+        """Update an existing Workspace member's role. Owner and self changes are forbidden."""
+        return await result(admin_member_role(workspace_id, user_id, MemberRole(role=role)))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_set_space_role(workspace_id: str, space_id: str, user_id: str, role: Literal["admin", "editor", "collaborator", "viewer"] | None) -> str:
+        """Set or remove a direct Space collaborator role where the manager is Space admin."""
+        return await result(admin_space_role(workspace_id, space_id, user_id, SpaceRole(role=role)))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_list_management_keys(workspace_id: str) -> str:
+        """List delegated management keys in this Workspace."""
+        return await result(admin_management_keys(workspace_id))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_revoke_management_key(workspace_id: str, key_id: str) -> str:
+        """Revoke a delegated management key in this Workspace."""
+        return await result(admin_revoke_management_key(workspace_id, key_id))
+
+
+    @mcp.tool()
+    async def tsuzunowa_agent_update_record(workspace_id: str, record_id: str, expected_revision: str, name: str | None = None, fields: dict[str, str | None] | None = None) -> str:
+        """Update a record name and existing text fields at its observed revision."""
+        return await result(update_record(workspace_id, record_id, RecordInput(expectedRevision=expected_revision, name=name, fields=fields or {})))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_list_server_management_keys() -> str:
+        """List management keys server-wide with a server-level management bearer."""
+        return await result(admin_global_management_keys())
+
+    @mcp.tool()
+    async def tsuzunowa_manage_revoke_server_management_key(key_id: str) -> str:
+        """Revoke a management key server-wide with a server-level management bearer."""
+        return await result(admin_revoke_global_management_key(key_id))
+
+    return mcp

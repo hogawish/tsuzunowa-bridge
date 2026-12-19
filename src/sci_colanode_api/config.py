@@ -34,6 +34,29 @@ class Settings(BaseSettings):
     sidecar_auto_start: bool = True
     sidecar_dir: str = str(ROOT_DIR / "sidecar")
 
+    # Dedicated scoped transport to one trusted Tsuzunowa server.
+    agent_server_url: str = ""
+    agent_only: bool = False
+
+    @field_validator("agent_server_url")
+    @classmethod
+    def validate_agent_server_url(cls, value: str) -> str:
+        if not value:
+            return ""
+        parsed = urlsplit(value)
+        if (
+            not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or (parsed.scheme != "https" and not (
+                parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+            ))
+        ):
+            raise ValueError("AGENT_SERVER_URL must be an HTTPS server URL or a loopback HTTP URL")
+        return value.rstrip("/")
+
     bridge_secret: str = ""
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 8786
