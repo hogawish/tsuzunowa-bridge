@@ -100,7 +100,7 @@ def test_scoped_mcp_calls_use_the_request_bearer(monkeypatch):
     seen = []
 
     async def upstream(method, path, **kwargs):
-        seen.append((agent._agent_token.get(), method, path))
+        seen.append((agent._agent_token.get(), method, path, kwargs.get('body')))
         return {"workspaceId": "w" * 28}
 
     monkeypatch.setenv("AGENT_ONLY", "true")
@@ -123,6 +123,16 @@ def test_scoped_mcp_calls_use_the_request_bearer(monkeypatch):
             called = message("tools/call", {"name": "tsuzunowa_agent_session", "arguments": {}}, 2)
             assert called.status_code == 200
             assert "workspaceId" in called.text
-            assert seen == [("Bearer " + token, "GET", "/session")]
+            created = message("tools/call", {"name": "tsuzunowa_agent_create_workspace", "arguments": {"name": "New Workspace"}}, 3)
+            assert created.status_code == 200
+            assert "workspaceId" in created.text
+            invited = message("tools/call", {"name": "tsuzunowa_manage_invite", "arguments": {"workspace_id": "w" * 28, "email": "guest@example.test", "role": "guest"}}, 4)
+            assert invited.status_code == 200
+            assert "workspaceId" in invited.text
+            assert seen == [
+                ("Bearer " + token, "GET", "/session", None),
+                ("Bearer " + token, "POST", "/workspaces", {"name": "New Workspace", "description": "", "avatar": "", "kind": "team"}),
+                ("Bearer " + token, "POST", "/administration/workspaces/" + "w" * 28 + "/invitations", {"email": "guest@example.test", "role": "guest"}),
+            ]
     finally:
         get_settings.cache_clear()

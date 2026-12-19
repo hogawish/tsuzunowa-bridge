@@ -105,6 +105,35 @@ class SearchBody(BaseModel):
     after: str | None = None
 
 
+class WorkspaceCreate(BaseModel):
+    name: str
+    description: str = ""
+    avatar: str = ""
+    kind: Literal["team", "personal"] = "team"
+
+
+class SpaceCreate(BaseModel):
+    name: str
+    description: str | None = None
+
+
+class NodeCreate(BaseModel):
+    type: Literal["page", "folder", "database", "record"]
+    name: str
+    textFields: list[str] | None = None
+    fields: dict[str, str] | None = None
+
+
+class RenameBody(BaseModel):
+    name: str
+    expectedRevision: str
+
+
+class ParagraphBody(BaseModel):
+    text: str
+    expectedRevision: str
+
+
 def _workspace(workspace_id: str) -> str:
     return "/workspaces/" + _id(workspace_id)
 
@@ -116,6 +145,36 @@ def _node(workspace_id: str, node_id: str) -> str:
 @router.get("/session")
 async def session():
     return await server_request("GET", "/session")
+
+
+@router.get("/workspaces")
+async def workspaces():
+    return await server_request("GET", "/workspaces")
+
+
+@router.post("/workspaces")
+async def create_workspace(body: WorkspaceCreate):
+    return await server_request("POST", "/workspaces", body=body.model_dump())
+
+
+@router.post("/workspaces/{workspace_id}/spaces")
+async def create_space(workspace_id: str, body: SpaceCreate):
+    return await server_request("POST", _workspace(workspace_id) + "/spaces", body=body.model_dump(exclude_none=True))
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/children")
+async def create_node(workspace_id: str, node_id: str, body: NodeCreate):
+    return await server_request("POST", _node(workspace_id, node_id) + "/children", body=body.model_dump(exclude_none=True))
+
+
+@router.patch("/workspaces/{workspace_id}/nodes/{node_id}/name")
+async def rename_node(workspace_id: str, node_id: str, body: RenameBody):
+    return await server_request("PATCH", _node(workspace_id, node_id) + "/name", body=body.model_dump())
+
+
+@router.patch("/workspaces/{workspace_id}/nodes/{node_id}/body/paragraphs/{block_id}")
+async def update_paragraph(workspace_id: str, node_id: str, block_id: str, body: ParagraphBody):
+    return await server_request("PATCH", _node(workspace_id, node_id) + "/body/paragraphs/" + _id(block_id), body=body.model_dump())
 
 
 @router.get("/workspaces/{workspace_id}/spaces")
@@ -188,6 +247,13 @@ class ManagedKeyInput(BaseModel):
     name: str
     scopes: dict[str, Literal["read", "write"]]
     expiresAt: str
+    allowWorkspaceCreation: bool | None = None
+    allowSpaceCreation: bool | None = None
+
+
+class InviteInput(BaseModel):
+    email: str
+    role: Literal["collaborator", "guest"]
 
 
 class IssueManagedKeyInput(ManagedKeyInput):
@@ -222,6 +288,31 @@ async def admin_users(workspace_id: str):
     return await server_request("GET", _admin(workspace_id) + "/users")
 
 
+@router.get("/administration/workspaces/{workspace_id}/spaces")
+async def membership_spaces(workspace_id: str):
+    return await server_request("GET", _admin(workspace_id) + "/spaces")
+
+
+@router.get("/administration/workspaces/{workspace_id}/invitations")
+async def invitations(workspace_id: str):
+    return await server_request("GET", _admin(workspace_id) + "/invitations")
+
+
+@router.post("/administration/workspaces/{workspace_id}/invitations")
+async def invite(workspace_id: str, body: InviteInput):
+    return await server_request("POST", _admin(workspace_id) + "/invitations", body=body.model_dump())
+
+
+@router.post("/administration/workspaces/{workspace_id}/invitations/{user_id}/resend")
+async def resend_invitation(workspace_id: str, user_id: str):
+    return await server_request("POST", _admin(workspace_id) + "/invitations/" + _id(user_id) + "/resend")
+
+
+@router.delete("/administration/workspaces/{workspace_id}/invitations/{user_id}")
+async def cancel_invitation(workspace_id: str, user_id: str):
+    return await server_request("DELETE", _admin(workspace_id) + "/invitations/" + _id(user_id))
+
+
 @router.get("/administration/workspaces/{workspace_id}/keys")
 async def admin_keys(workspace_id: str):
     return await server_request("GET", _admin(workspace_id) + "/keys")
@@ -229,12 +320,12 @@ async def admin_keys(workspace_id: str):
 
 @router.post("/administration/workspaces/{workspace_id}/keys")
 async def admin_issue_key(workspace_id: str, body: IssueManagedKeyInput):
-    return await server_request("POST", _admin(workspace_id) + "/keys", body=body.model_dump())
+    return await server_request("POST", _admin(workspace_id) + "/keys", body=body.model_dump(exclude_none=True))
 
 
 @router.patch("/administration/workspaces/{workspace_id}/keys/{key_id}")
 async def admin_update_key(workspace_id: str, key_id: str, body: ManagedKeyInput):
-    return await server_request("PATCH", _admin(workspace_id) + "/keys/" + _key_id(key_id), body=body.model_dump())
+    return await server_request("PATCH", _admin(workspace_id) + "/keys/" + _key_id(key_id), body=body.model_dump(exclude_none=True))
 
 
 @router.delete("/administration/workspaces/{workspace_id}/keys/{key_id}")
@@ -285,8 +376,38 @@ def create_agent_mcp() -> MCPServer:
 
     @mcp.tool()
     async def tsuzunowa_agent_session() -> str:
-        """Resolve the server-verified Workspace and account of the current key."""
+        """Resolve the verified account and a current Workspace, if available. A creation-only key may have null Workspace/user IDs; use list_workspaces for its explicit scopes."""
         return await result(session())
+
+    @mcp.tool()
+    async def tsuzunowa_agent_list_workspaces() -> str:
+        """List the Workspace scopes and creation capabilities of this key."""
+        return await result(workspaces())
+
+    @mcp.tool()
+    async def tsuzunowa_agent_create_workspace(name: str, description: str = "", kind: Literal["team", "personal"] = "team") -> str:
+        """Create a Workspace using an explicit creation capability and the account's current policy. Its Home becomes writable by this key."""
+        return await result(create_workspace(WorkspaceCreate(name=name, description=description, kind=kind)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_create_space(workspace_id: str, name: str, description: str | None = None) -> str:
+        """Create a new private Space in a permitted Workspace and grant this key access to that Space."""
+        return await result(create_space(workspace_id, SpaceCreate(name=name, description=description)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_create_node(workspace_id: str, parent_id: str, type: Literal["page", "folder", "database", "record"], name: str, text_fields: list[str] | None = None, fields: dict[str, str] | None = None) -> str:
+        """Create a child Page, Folder, Database (optional text-field names) or Record (existing text field IDs and values)."""
+        return await result(create_node(workspace_id, parent_id, NodeCreate(type=type, name=name, textFields=text_fields, fields=fields)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_rename_node(workspace_id: str, node_id: str, name: str, expected_revision: str) -> str:
+        """Rename a node using its observed metadata revision."""
+        return await result(rename_node(workspace_id, node_id, RenameBody(name=name, expectedRevision=expected_revision)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_update_paragraph(workspace_id: str, node_id: str, block_id: str, text: str, expected_revision: str) -> str:
+        """Replace one existing plain-text paragraph at the observed body revision."""
+        return await result(update_paragraph(workspace_id, node_id, block_id, ParagraphBody(text=text, expectedRevision=expected_revision)))
 
     @mcp.tool()
     async def tsuzunowa_agent_list_spaces(workspace_id: str) -> str:
@@ -342,6 +463,31 @@ def create_agent_mcp() -> MCPServer:
         return await result(admin_users(workspace_id))
 
     @mcp.tool()
+    async def tsuzunowa_manage_list_membership_spaces(workspace_id: str) -> str:
+        """List membership metadata for Spaces where this manager is a direct admin or has an explicit Space management grant."""
+        return await result(membership_spaces(workspace_id))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_list_invitations(workspace_id: str) -> str:
+        """List member accounts and invitation or registration status in the delegated Workspace."""
+        return await result(invitations(workspace_id))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_invite(workspace_id: str, email: str, role: Literal["collaborator", "guest"]) -> str:
+        """Invite an account to the delegated Workspace. Account verification policy applies."""
+        return await result(invite(workspace_id, InviteInput(email=email, role=role)))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_resend_invitation(workspace_id: str, user_id: str) -> str:
+        """Resend an outstanding invitation."""
+        return await result(resend_invitation(workspace_id, user_id))
+
+    @mcp.tool()
+    async def tsuzunowa_manage_cancel_invitation(workspace_id: str, user_id: str) -> str:
+        """Withdraw an invitation before the target account becomes active."""
+        return await result(cancel_invitation(workspace_id, user_id))
+
+    @mcp.tool()
     async def tsuzunowa_manage_list_keys(workspace_id: str) -> str:
         """List Agent key metadata for the managed Workspace. Secrets are absent."""
         return await result(admin_keys(workspace_id))
@@ -350,19 +496,23 @@ def create_agent_mcp() -> MCPServer:
     async def tsuzunowa_manage_issue_key(
         workspace_id: str, account_id: str, name: str,
         scopes: dict[str, Literal["read", "write"]], expires_at: str,
+        allow_workspace_creation: bool | None = None, allow_space_creation: bool | None = None,
     ) -> str:
         """Create a pending content key for a target account. Only that account can claim its secret."""
         return await result(admin_issue_key(workspace_id, IssueManagedKeyInput(
-            name=name, scopes=scopes, expiresAt=expires_at, accountId=account_id)))
+            name=name, scopes=scopes, expiresAt=expires_at, accountId=account_id,
+            allowWorkspaceCreation=allow_workspace_creation, allowSpaceCreation=allow_space_creation)))
 
     @mcp.tool()
     async def tsuzunowa_manage_update_key(
         workspace_id: str, key_id: str, name: str,
         scopes: dict[str, Literal["read", "write"]], expires_at: str,
+        allow_workspace_creation: bool | None = None, allow_space_creation: bool | None = None,
     ) -> str:
         """Update an existing content key's allowed scopes and expiration."""
         return await result(admin_update_key(workspace_id, key_id, ManagedKeyInput(
-            name=name, scopes=scopes, expiresAt=expires_at)))
+            name=name, scopes=scopes, expiresAt=expires_at,
+            allowWorkspaceCreation=allow_workspace_creation, allowSpaceCreation=allow_space_creation)))
 
     @mcp.tool()
     async def tsuzunowa_manage_revoke_key(workspace_id: str, key_id: str) -> str:
@@ -376,7 +526,7 @@ def create_agent_mcp() -> MCPServer:
 
     @mcp.tool()
     async def tsuzunowa_manage_set_space_role(workspace_id: str, space_id: str, user_id: str, role: Literal["admin", "editor", "collaborator", "viewer"] | None) -> str:
-        """Set or remove a direct Space collaborator role where the manager is Space admin."""
+        """Set or remove a direct Space collaborator role under the server's management or membership delegation rules."""
         return await result(admin_space_role(workspace_id, space_id, user_id, SpaceRole(role=role)))
 
     @mcp.tool()
