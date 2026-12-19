@@ -58,3 +58,49 @@ The Node sidecar uses the Apache-2.0 Colanode client at `v0.4.7`. The initial co
 Independent fork of [SCI Colanode Bridge by SCI Marketing](https://github.com/jose290594/sci_colanode_api/tree/7e6509464c3bbcbc53d34ce124d52d7bf4f1aa95). This fork starts at upstream commit `7e6509464c3bbcbc53d34ce124d52d7bf4f1aa95`. The earlier reference `e0d8c563511e52f328c9d40cbbfb7fc820e35297` was checked against the same upstream tree, `9d546d909e6f25bc79b027b7aa79f7b47e548602`. Fork changes are marked in modified upstream source files.
 
 Distributed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for the upstream and bundled Colanode attribution.
+## Server-authorized Agent keys (new Tsuzunowa servers)
+
+This transport requires the Tsuzunowa server's Agent API migration and routes.
+Use a separate bridge process with `AGENT_ONLY=true` and
+`AGENT_SERVER_URL=https://your-tsuzunowa-server.example` (or a loopback HTTP
+URL for local development). The trusted target URL is fixed in bridge configuration;
+redirects and proxy environment discovery are disabled. In this mode the legacy
+REST/MCP and account administration routes and the Node sidecar are disabled.
+
+Create a content key in Tsuzunowa Account settings → Agent API keys. Each key
+has one Workspace, one or more Space grants, read or read/write access and
+expiration. The server checks the account's live access and the key's scope
+for each operation. Key secrets are shown only upon issuance or designated
+owner claim. Never enter a new server key in legacy bridge account setup.
+
+Configure your MCP client for `http://127.0.0.1:8786/agent/mcp/` with
+`Authorization: Bearer <server-issued-key>`. Use `/agent/v1` for REST.
+`GET /agent/v1/session` resolves a content key's Workspace and account.
+Available tools list Spaces, node metadata and children, Page/Record bodies,
+search, download files, append text and update record text fields. Append and
+record edit require the current observed revision. A 409 response means to
+reread and decide whether to retry. Content already delivered to a caller
+cannot be recalled by revocation.
+
+A separately issued `tzn_manage_` key provides access administration. It
+may be restricted to a Workspace or delegated by a configured server operator
+for the whole server. The corresponding MCP tools start with
+`tsuzunowa_manage_`. They can enumerate membership and key metadata, register
+pending content keys on behalf of other accounts, modify/revoke their scopes,
+change supported Workspace and Space membership roles, and revoke management
+keys. A delegated content key has no usable secret until the target account
+claims it using its own signed-in Tsuzunowa session. Management keys cannot
+read content or claim another account's secret. Server-level management of
+Space membership still requires the manager's own Space-admin access.
+
+Existing `sc_mcp_` bearer and sidecar-based `/v1` and `/mcp/` transport remain
+available with `AGENT_ONLY=false`. Configure new scoped clients independently,
+verify reads and an allowed save, then switch their endpoint and credential.
+Remove old client credentials when they are no longer needed. Existing legacy
+clients retain their account-wide authority; scoped keys cannot use these routes.
+The scoped endpoint intentionally supports a smaller operation set and does
+not establish a device session, local synchronization cache or WebSocket
+subscription. Unsupported operations fail closed on the scoped transport.
+
+Server implementation and full authorization test matrix live in the
+`hogawish/tsuzunowa` Agent API feature PR.
