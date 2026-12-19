@@ -68,7 +68,7 @@ redirects and proxy environment discovery are disabled. In this mode the legacy
 REST/MCP and account administration routes and the Node sidecar are disabled.
 
 Create a content key in Tsuzunowa Account settings → Agent API keys. Each key
-has one Workspace, one or more Space grants, read or read/write access and
+has an initial Workspace, one or more Space grants, read or read/write access and
 expiration. The server checks the account's live access and the key's scope
 for each operation. Key secrets are shown only upon issuance or designated
 owner claim. Never enter a new server key in legacy bridge account setup.
@@ -82,6 +82,17 @@ record edit require the current observed revision. A 409 response means to
 reread and decide whether to retry. Content already delivered to a caller
 cannot be recalled by revocation.
 
+On servers supporting Agent provisioning, Account settings also offers explicit
+Workspace-creation and Space-creation permissions. A key can create Workspaces
+when the account's current creation policy permits it, and create private Spaces
+within its authorized Workspaces. The initial Home and newly created Spaces
+become writable by that key; existing unrelated Workspaces and Spaces require
+their own grant. `tsuzunowa_agent_list_workspaces` reports the currently
+accessible Workspace scopes. The new creation tools also support Pages, Folders,
+Databases with text fields and Records. Scoped rename and plain-text paragraph
+edits require the current revision. Read the server result before repeating a
+creation request after a transport interruption.
+
 A separately issued `tzn_manage_` key provides access administration. It
 may be restricted to a Workspace or delegated by a configured server operator
 for the whole server. The corresponding MCP tools start with
@@ -92,6 +103,16 @@ keys. A delegated content key has no usable secret until the target account
 claims it using its own signed-in Tsuzunowa session. Management keys cannot
 read content or claim another account's secret. Server-level management of
 Space membership still requires the manager's own Space-admin access.
+
+A configured server operator can separately delegate invitation and membership
+management to an active member of a particular Workspace. The member can issue
+a management key with that purpose from Account settings. This key's tools
+include invitation listing, inviting, resending and cancelling outstanding
+invitations, listing Space membership metadata, and changing permitted member
+roles. The account verification mode, including manual approval, governs
+invited accounts. Content access and access-key administration require their
+respective separate keys. Revoking the membership delegation takes effect on
+the next request.
 
 Existing `sc_mcp_` bearer and sidecar-based `/v1` and `/mcp/` transport remain
 available with `AGENT_ONLY=false`. Configure new scoped clients independently,
