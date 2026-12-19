@@ -376,7 +376,7 @@ def create_agent_mcp() -> MCPServer:
 
     @mcp.tool()
     async def tsuzunowa_agent_session() -> str:
-        """Resolve the server-verified Workspace and account of the current key."""
+        """Resolve the verified account and a current Workspace, if available. A creation-only key may have null Workspace/user IDs; use list_workspaces for its explicit scopes."""
         return await result(session())
 
     @mcp.tool()

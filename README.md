@@ -75,7 +75,10 @@ owner claim. Never enter a new server key in legacy bridge account setup.
 
 Configure your MCP client for `http://127.0.0.1:8786/agent/mcp/` with
 `Authorization: Bearer <server-issued-key>`. Use `/agent/v1` for REST.
-`GET /agent/v1/session` resolves a content key's Workspace and account.
+`GET /agent/v1/session` resolves a content key's account and current Workspace.
+If its initial scope is unavailable, the server can resolve a surviving generated
+Workspace. A creation-only key may have null Workspace/user IDs; list the
+current Workspace scopes before choosing a content target.
 Available tools list Spaces, node metadata and children, Page/Record bodies,
 search, download files, append text and update record text fields. Append and
 record edit require the current observed revision. A 409 response means to
@@ -113,6 +116,11 @@ roles. The account verification mode, including manual approval, governs
 invited accounts. Content access and access-key administration require their
 respective separate keys. Revoking the membership delegation takes effect on
 the next request.
+Private Space membership metadata and changes require direct Space-admin access
+or an explicit selection by the server operator. Removing and rejoining a
+Workspace membership does not revive its old scoped content or management
+credentials. A server operator must renew a membership delegation before the
+member issues a new membership-purpose key.
 
 Existing `sc_mcp_` bearer and sidecar-based `/v1` and `/mcp/` transport remain
 available with `AGENT_ONLY=false`. Configure new scoped clients independently,
