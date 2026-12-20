@@ -96,6 +96,31 @@ Databases with text fields and Records. Scoped rename and plain-text paragraph
 edits require the current revision. Read the server result before repeating a
 creation request after a transport interruption.
 
+On servers supporting scoped attachments, first call
+`tsuzunowa_agent_allocate_file_id` to allocate a client-side ID without
+creating a server file. Use `tsuzunowa_agent_upload_file` with the
+authorized Workspace and parent IDs, allocated file ID, name, MIME type and
+base64 data for files up to 5 MiB. Keep the same ID and exact bytes if an
+operation is interrupted. The Bridge binds the SHA-256 digest, resolves the
+existing file and resumes at the live TUS offset. For larger files,
+create the pending file at
+`POST /agent/v1/workspaces/{workspace_id}/nodes/{parent_id}/files`
+with `name`, `mimeType`, byte `size`, client-issued `fileId` and
+lowercase `sha256`, then use that ID at
+`/agent/v1/workspaces/{workspace_id}/files/{file_id}/tus`. The Bridge
+streams POST/HEAD/PATCH/DELETE requests using TUS 1.0 fixed lengths and
+offsets, and handles the server's returned Location within the Bridge endpoint.
+On interrupted uploads, resume using HEAD and the observed offset. A pending
+upload can be cancelled and restarted against the same file ID.
+
+After the file is Ready, use `tsuzunowa_agent_append_file` or
+`POST /agent/v1/workspaces/{workspace_id}/nodes/{document_id}/body/files`
+with the returned direct child file ID and the document's observed revision
+(null for a new body). The content key needs a live write grant and the
+server enforces owner and file version restrictions. Read the body and
+downloaded bytes to verify the saved attachment. Arbitrary block mutation
+and attachment deletion still require their supported legacy operations.
+
 A separately issued `tzn_manage_` key provides access administration. It
 may be restricted to a Workspace or delegated by a configured server operator
 for the whole server. The corresponding MCP tools start with

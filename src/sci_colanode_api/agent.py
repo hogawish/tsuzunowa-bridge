@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
+import secrets
+import time
 from contextvars import ContextVar
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field
@@ -20,6 +23,7 @@ from sci_colanode_api.config import get_settings
 _agent_token: ContextVar[str | None] = ContextVar("tsuzunowa_agent_token", default=None)
 _token_pattern = re.compile(r"Bearer tzn_(?:agent|manage)_[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}")
 _id_pattern = re.compile(r"[a-z0-9]{28}")
+_file_id_pattern = re.compile(r"[0-7][0-9a-hjkmnp-tv-z]{25}fi")
 router = APIRouter(prefix="/agent/v1")
 
 
@@ -134,12 +138,29 @@ class ParagraphBody(BaseModel):
     expectedRevision: str
 
 
+class FileCreate(BaseModel):
+    name: str
+    mimeType: str
+    size: int
+    fileId: str | None = None
+    sha256: str | None = None
+
+
+class FileAppend(BaseModel):
+    fileId: str
+    expectedRevision: str | None
+
+
 def _workspace(workspace_id: str) -> str:
     return "/workspaces/" + _id(workspace_id)
 
 
 def _node(workspace_id: str, node_id: str) -> str:
     return _workspace(workspace_id) + "/nodes/" + _id(node_id)
+
+
+def _tus_path(workspace_id: str, file_id: str) -> str:
+    return _workspace(workspace_id) + "/files/" + _id(file_id) + "/tus"
 
 
 @router.get("/session")
@@ -165,6 +186,52 @@ async def create_space(workspace_id: str, body: SpaceCreate):
 @router.post("/workspaces/{workspace_id}/nodes/{node_id}/children")
 async def create_node(workspace_id: str, node_id: str, body: NodeCreate):
     return await server_request("POST", _node(workspace_id, node_id) + "/children", body=body.model_dump(exclude_none=True))
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/files")
+async def create_file(workspace_id: str, node_id: str, body: FileCreate):
+    return await server_request("POST", _node(workspace_id, node_id) + "/files", body=body.model_dump(exclude_none=True))
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/body/files")
+async def append_file(workspace_id: str, node_id: str, body: FileAppend):
+    _id(body.fileId)
+    return await server_request("POST", _node(workspace_id, node_id) + "/body/files", body=body.model_dump())
+
+
+async def _tus_request(method: str, path: str, incoming_headers, content=None):
+    client, url, headers = _client_and_url(path)
+    # Forward just the protocol headers needed for a fixed-size upload, never
+    # the caller's Host/Authorization or arbitrary upstream locations.
+    for name in ("tus-resumable", "upload-length", "upload-offset",
+                 "upload-defer-length", "upload-concat", "content-type", "content-length"):
+        if name in incoming_headers:
+            headers[name] = incoming_headers[name]
+    try:
+        async with client:
+            response = await client.request(method, url, headers=headers, content=content)
+    except httpx.HTTPError:
+        raise HTTPException(502, "Agent upload server unavailable") from None
+    output_headers = {}
+    for name in ("tus-resumable", "upload-offset", "upload-length", "content-type"):
+        if name in response.headers:
+            output_headers[name] = response.headers[name]
+    if "location" in response.headers and response.is_success:
+        output_headers["Location"] = "/agent/v1" + path
+    status = response.status_code
+    if status >= 500 or 300 <= status < 400:
+        raise HTTPException(502, "Agent upload server rejected the operation")
+    return Response(
+        content=response.content if response.is_success and method != "HEAD" and status not in (201, 204) else None,
+        status_code=status, headers=output_headers,
+    )
+
+
+@router.api_route("/workspaces/{workspace_id}/files/{file_id}/tus",
+                  methods=["HEAD", "POST", "PATCH", "DELETE"])
+async def upload_tus(workspace_id: str, file_id: str, request: Request):
+    body = request.stream() if request.method in ("POST", "PATCH") else None
+    return await _tus_request(request.method, _tus_path(workspace_id, file_id), request.headers, body)
 
 
 @router.patch("/workspaces/{workspace_id}/nodes/{node_id}/name")
@@ -451,6 +518,94 @@ def create_agent_mcp() -> MCPServer:
         except HTTPException as exc:
             raise ValueError(f"Agent file operation denied or unavailable ({exc.status_code})") from None
         return json.dumps({"data": base64.b64encode(data).decode("ascii")})
+
+    @mcp.tool()
+    async def tsuzunowa_agent_allocate_file_id() -> str:
+        """Allocate a client-side file ID without creating any server data. Retain it for every retry of the same upload."""
+        alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+        value = (time.time_ns() // 1_000_000 << 80) | int.from_bytes(secrets.token_bytes(10), "big")
+        file_id = "".join(alphabet[(value >> shift) & 31] for shift in range(125, -1, -5)) + "fi"
+        return json.dumps({"id": file_id})
+
+    @mcp.tool()
+    async def tsuzunowa_agent_upload_file(workspace_id: str, parent_id: str,
+                                          file_id: str, name: str, mime_type: str, data_base64: str) -> str:
+        """Upload up to 5 MiB using a previously allocated file ID. Retry the same ID and exact bytes after interruption."""
+        if not _file_id_pattern.fullmatch(file_id):
+            raise ValueError("Allocate a valid file ID before uploading")
+        limit = 5 * 1024 * 1024
+        if len(data_base64) > ((limit + 2) // 3) * 4:
+            raise ValueError("File exceeds the MCP upload limit; use the resumable REST endpoint")
+        try:
+            data = base64.b64decode(data_base64, validate=True)
+        except (ValueError, TypeError):
+            raise ValueError("Invalid base64 file data") from None
+        if len(data) > limit:
+            raise ValueError("File exceeds the MCP upload limit; use the resumable REST endpoint")
+        digest = hashlib.sha256(data).hexdigest()
+        path = _tus_path(workspace_id, file_id)
+        protocol = {"tus-resumable": "1.0.0"}
+
+        def pending(status):
+            return json.dumps({"id": file_id, "status": "pending", "httpStatus": status})
+
+        try:
+            created = await create_file(workspace_id, parent_id, FileCreate(
+                name=name, mimeType=mime_type, size=len(data), fileId=file_id, sha256=digest))
+            if created.get("id") != file_id:
+                raise HTTPException(502, "Unexpected file identity")
+        except HTTPException as exc:
+            # A response can be lost after the server creates the file. The
+            # caller already knows the ID and can safely repeat this operation.
+            if exc.status_code >= 500 or exc.status_code == 429:
+                return pending(exc.status_code)
+            raise ValueError(f"File creation denied or unavailable ({exc.status_code})") from None
+        try:
+            head = await _tus_request("HEAD", path, protocol)
+            if head.status_code == 409:
+                # Physical bytes reached the end but Ready was never committed.
+                # Restart only this already bound, identical pending file.
+                cancel = await _tus_request("DELETE", path, protocol)
+                if cancel.status_code != 204:
+                    return pending(cancel.status_code)
+                head = await _tus_request("HEAD", path, protocol)
+            if head.status_code == 404:
+                start = await _tus_request("POST", path, {
+                    **protocol, "upload-length": str(len(data)), "content-length": "0"
+                }, b"")
+                if start.status_code != 201:
+                    return pending(start.status_code)
+                offset = 0
+            elif head.status_code == 200:
+                offset_header = head.headers.get("upload-offset", "")
+                length_header = head.headers.get("upload-length", "")
+                if not offset_header.isdecimal() or length_header != str(len(data)):
+                    return pending(409)
+                offset = int(offset_header)
+                if offset > len(data):
+                    return pending(409)
+            else:
+                return pending(head.status_code)
+            if offset < len(data):
+                patch = await _tus_request("PATCH", path, {
+                    **protocol, "upload-offset": str(offset),
+                    "content-type": "application/offset+octet-stream", "content-length": str(len(data)-offset)
+                }, data[offset:])
+                if patch.status_code not in (200, 204):
+                    return pending(patch.status_code)
+            final = await node(workspace_id, file_id)
+            if final.get("status") != 1:
+                return json.dumps({"id": file_id, "status": "pending"})
+        except HTTPException as exc:
+            return json.dumps({"id": file_id, "status": "pending", "httpStatus": exc.status_code})
+        return json.dumps({"id": file_id, "status": "ready", "size": len(data)})
+
+    @mcp.tool()
+    async def tsuzunowa_agent_append_file(workspace_id: str, node_id: str,
+                                          file_id: str, expected_revision: str | None) -> str:
+        """Append a ready file owned by the same Page/Record at its observed document revision."""
+        return await result(append_file(workspace_id, node_id, FileAppend(
+            fileId=file_id, expectedRevision=expected_revision)))
 
     @mcp.tool()
     async def tsuzunowa_manage_list_workspaces() -> str:
