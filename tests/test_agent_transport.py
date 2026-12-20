@@ -139,26 +139,43 @@ def test_scoped_tus_forwards_bytes_and_protocol_headers_without_redirect(monkeyp
 
 def test_scoped_mcp_upload_and_body_reference_use_same_bearer(monkeypatch):
     import base64
+    import hashlib
     import json
-    from fastapi import Response
+    from fastapi import HTTPException, Response
     from sci_colanode_api import agent
     from sci_colanode_api.main import create_app
 
     token = "tzn_agent_11111111-1111-4111-8111-111111111111." + "a" * 43
-    workspace, parent, file_id = "w" * 28, "p" * 28, "f" * 28
+    workspace, parent = "w" * 28, "p" * 28
+    file_id = None
+    initial_digest = hashlib.sha256(b"example").hexdigest()
+    offset = 3
+    create_count = 0
     seen = []
 
     async def upstream(method, path, **kwargs):
+        nonlocal create_count
         seen.append((agent._agent_token.get(), method, path, kwargs.get("body")))
         if path.endswith("/body/files"):
             return {"revision": "2"}
         if method == "POST":
+            create_count += 1
+            assert kwargs["body"]["fileId"] == file_id
+            if kwargs["body"]["sha256"] != initial_digest:
+                raise HTTPException(409, "Different content")
+            if create_count == 1:
+                raise HTTPException(502, "Simulated lost creation response")
             return {"id": file_id}
         return {"id": file_id, "status": 1}
 
     async def tus(method, path, incoming_headers, content=None):
+        nonlocal offset
         seen.append((agent._agent_token.get(), method, path, content))
-        return Response(status_code=201 if method == "POST" else 204)
+        if method == "HEAD":
+            return Response(status_code=200, headers={"Upload-Offset":str(offset),"Upload-Length":"7"})
+        assert method == "PATCH" and incoming_headers["upload-offset"] == "3"
+        offset += len(content)
+        return Response(status_code=204, headers={"Upload-Offset":str(offset)})
 
     monkeypatch.setenv("AGENT_ONLY", "true")
     monkeypatch.setenv("AGENT_SERVER_URL", "https://server.invalid")
@@ -184,23 +201,33 @@ def test_scoped_mcp_upload_and_body_reference_use_same_bearer(monkeypatch):
             assert call("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                        "clientInfo": {"name": "test", "version": "1"}}, 1).status_code == 200
             call("notifications/initialized", {})
-            args = {"workspace_id": workspace, "parent_id": parent, "name": "test.txt",
+            allocated = tool_result(call("tools/call",{"name":"tsuzunowa_agent_allocate_file_id","arguments":{}},2))
+            file_id = json.loads(allocated["content"][0]["text"])["id"]
+            assert agent._file_id_pattern.fullmatch(file_id)
+            args = {"workspace_id": workspace, "parent_id": parent, "file_id":file_id,"name": "test.txt",
                     "mime_type": "text/plain", "data_base64": base64.b64encode(b"example").decode()}
+            lost = tool_result(call("tools/call", {"name":"tsuzunowa_agent_upload_file","arguments":args},3))
+            assert json.loads(lost["content"][0]["text"]) == {"id":file_id,"status":"pending","httpStatus":502}
             value = tool_result(call("tools/call", {"name": "tsuzunowa_agent_upload_file",
-                                                    "arguments": args}, 2))
+                                                    "arguments": args}, 4))
             assert json.loads(value["content"][0]["text"]) == {"id": file_id, "status": "ready", "size": 7}
+            retried = tool_result(call("tools/call",{"name":"tsuzunowa_agent_upload_file","arguments":args},5))
+            assert json.loads(retried["content"][0]["text"]) == {"id":file_id,"status":"ready","size":7}
             embedded = tool_result(call("tools/call", {"name": "tsuzunowa_agent_append_file",
                                                        "arguments": {"workspace_id": workspace, "node_id": parent,
-                                                                     "file_id": file_id, "expected_revision": None}}, 3))
+                                                                     "file_id": file_id, "expected_revision": None}}, 6))
             assert json.loads(embedded["content"][0]["text"]) == {"revision": "2"}
+            args["data_base64"] = base64.b64encode(b"changed").decode()
+            conflict = tool_result(call("tools/call",{"name":"tsuzunowa_agent_upload_file","arguments":args},7))
+            assert conflict["isError"] is True
             args["data_base64"] = "invalid!"
             denied = tool_result(call("tools/call", {"name": "tsuzunowa_agent_upload_file",
-                                                     "arguments": args}, 4))
+                                                     "arguments": args}, 8))
             assert denied["isError"] is True
-        assert len(seen) == 5
+        assert [entry[1] for entry in seen] == ["POST","POST","HEAD","PATCH","GET","POST","HEAD","GET","POST","POST"]
         assert all(request[0] == "Bearer " + token for request in seen)
-        assert seen[2][3] == b"example"
-        assert seen[4][3] == {"fileId": file_id, "expectedRevision": None}
+        assert seen[3][3] == b"mple"
+        assert seen[8][3] == {"fileId": file_id, "expectedRevision": None}
     finally:
         get_settings.cache_clear()
 

@@ -96,12 +96,17 @@ Databases with text fields and Records. Scoped rename and plain-text paragraph
 edits require the current revision. Read the server result before repeating a
 creation request after a transport interruption.
 
-On servers supporting scoped attachments, use `tsuzunowa_agent_upload_file`
-with the authorized Workspace and parent IDs, name, MIME type and base64 data
-for files up to 5 MiB. Read its status and returned file ID. For larger files,
+On servers supporting scoped attachments, first call
+`tsuzunowa_agent_allocate_file_id` to allocate a client-side ID without
+creating a server file. Use `tsuzunowa_agent_upload_file` with the
+authorized Workspace and parent IDs, allocated file ID, name, MIME type and
+base64 data for files up to 5 MiB. Keep the same ID and exact bytes if an
+operation is interrupted. The Bridge binds the SHA-256 digest, resolves the
+existing file and resumes at the live TUS offset. For larger files,
 create the pending file at
 `POST /agent/v1/workspaces/{workspace_id}/nodes/{parent_id}/files`
-with `name`, `mimeType` and byte `size`, then use the returned ID at
+with `name`, `mimeType`, byte `size`, client-issued `fileId` and
+lowercase `sha256`, then use that ID at
 `/agent/v1/workspaces/{workspace_id}/files/{file_id}/tus`. The Bridge
 streams POST/HEAD/PATCH/DELETE requests using TUS 1.0 fixed lengths and
 offsets, and handles the server's returned Location within the Bridge endpoint.
