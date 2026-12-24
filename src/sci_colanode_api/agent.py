@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from sci_colanode_api import __version__
 from sci_colanode_api.config import get_settings
@@ -171,41 +171,47 @@ class ParagraphBody(BaseModel):
     expectedRevision: str
 
 
-class InsertBlocks(BaseModel):
+class StrictBody(BaseModel):
+    # A name that is dropped here never reaches the strict check of the server,
+    # and without lastBlockId, for one, a replacement means a single block.
+    model_config = ConfigDict(extra="forbid")
+
+
+class InsertBlocks(StrictBody):
     expectedRevision: str | None
     blocks: list[dict[str, Any]]
     after: str = "end"
 
 
-class ReplaceBlocks(BaseModel):
+class ReplaceBlocks(StrictBody):
     expectedRevision: str
     blocks: list[dict[str, Any]]
     firstBlockId: str
     lastBlockId: str | None = None
 
 
-class OverwriteBody(BaseModel):
+class OverwriteBody(StrictBody):
     expectedRevision: str
     blocks: list[dict[str, Any]]
 
 
-class DatabaseCreate(BaseModel):
+class DatabaseCreate(StrictBody):
     name: str
     fields: list[dict[str, Any]] = Field(default_factory=list)
     views: list[dict[str, Any]] | None = None
 
 
-class RecordsCreate(BaseModel):
+class RecordsCreate(StrictBody):
     records: list[dict[str, Any]]
 
 
-class RecordValues(BaseModel):
+class RecordValues(StrictBody):
     expectedRevision: str
     name: str | None = None
     values: dict[str, Any] = Field(default_factory=dict)
 
 
-class ViewCreate(BaseModel):
+class ViewCreate(StrictBody):
     view: dict[str, Any]
 
 
@@ -554,8 +560,22 @@ async def admin_revoke_global_management_key(key_id: str):
     return await server_request("DELETE", "/administration/management-keys/" + _key_id(key_id))
 
 
+class StrictMCPServer(MCPServer):
+    """Refuses argument names a tool does not have. The library drops them."""
+
+    async def call_tool(self, name, arguments, context=None):
+        for tool in await self.list_tools():
+            if tool.name == name:
+                known = tool.input_schema.get("properties", {})
+                unknown = [_text(key, 100) for key in arguments if key not in known]
+                if unknown:
+                    raise ToolError(f"Unknown arguments: {', '.join(unknown[:20])}. "
+                                    f"Nothing was sent. {name} takes: {', '.join(known) or 'none'}")
+        return await super().call_tool(name, arguments, context)
+
+
 def create_agent_mcp() -> MCPServer:
-    mcp = MCPServer(name="Tsuzunowa Agent API", version=__version__)
+    mcp = StrictMCPServer(name="Tsuzunowa Agent API", version=__version__)
 
     async def result(operation) -> str:
         try:

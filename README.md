@@ -132,7 +132,9 @@ block IDs or order values, and names columns and options by their names. The
 server checks a request as a whole: a 422 response names the part to correct
 and means that nothing was written. A 409 response means to read again. If the
 server has no such route yet, the response says to update it; every other tool
-keeps working with that server.
+keeps working with that server. The Bridge itself refuses a misspelled argument
+of any Agent tool, and a misspelled top-level name in the write requests above,
+before anything is sent.
 
 After the file is Ready, use `tsuzunowa_agent_append_file` or
 `POST /agent/v1/workspaces/{workspace_id}/nodes/{document_id}/body/files`

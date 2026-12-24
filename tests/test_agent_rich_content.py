@@ -153,6 +153,50 @@ def test_nothing_is_sent_for_an_empty_replacement_or_a_wrong_id(server):
     assert server.requests == []
 
 
+@pytest.mark.parametrize("method, path, body, wrong", [
+    ("POST", "/body/blocks", {"expectedRevision": "1", "blocks": BLOCKS}, {"After": BLOCK}),
+    ("PATCH", "/body/blocks", {"expectedRevision": "1", "blocks": BLOCKS, "firstBlockId": BLOCK},
+     {"lastBlockID": NODE}),
+    ("PUT", "/body/blocks", {"expectedRevision": "1", "blocks": BLOCKS}, {"firstBlockId": BLOCK}),
+    ("POST", "/databases", {"name": "Work"}, {"Fields": FIELDS}),
+    ("POST", "/records", {"records": RECORDS}, {"record": RECORDS}),
+    ("PATCH", "/values", {"expectedRevision": "1", "values": {"Hours": 1}}, {"Name": "Row"}),
+    ("POST", "/views", {"view": VIEW}, {"name": "Board"}),
+])
+def test_rest_sends_nothing_when_a_name_is_unknown(server, method, path, body, wrong):
+    def send(value):
+        return server.client.request(
+            method, f"/agent/v1/workspaces/{WORKSPACE}/nodes/{NODE}{path}",
+            headers={"Authorization": BEARER}, json=value)
+
+    refused = send({**body, **wrong})
+    assert refused.status_code == 422
+    assert next(iter(wrong)) in refused.text
+    assert server.requests == []
+    assert send(body).status_code == 200
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("tool, arguments, wrong", [
+    ("append_blocks", {"node_id": NODE, "blocks": BLOCKS, "expected_revision": "1"}, {"After": BLOCK}),
+    ("replace_blocks", {"node_id": NODE, "blocks": BLOCKS, "expected_revision": "1", "first_block_id": BLOCK},
+     {"last_block_ID": NODE}),
+    ("delete_blocks", {"node_id": NODE, "expected_revision": "1", "first_block_id": BLOCK}, {"lastBlockId": NODE}),
+    ("replace_body", {"node_id": NODE, "blocks": BLOCKS, "expected_revision": "1"}, {"first_block_id": BLOCK}),
+    ("create_database", {"parent_id": NODE, "name": "Work", "fields": FIELDS}, {"view": [VIEW]}),
+    ("create_records", {"database_id": NODE, "records": RECORDS}, {"record": RECORDS}),
+    ("set_record_values", {"record_id": NODE, "expected_revision": "1", "name": "Row"}, {"value": {"Hours": 1}}),
+    ("create_view", {"database_id": NODE, "view": VIEW}, {"name": "Board"}),
+])
+def test_tools_send_nothing_when_a_name_is_unknown(server, tool, arguments, wrong):
+    refused = call_tool(server, tool, **arguments, **wrong)
+    assert refused.get("isError") is True
+    assert next(iter(wrong)) in refused["content"][0]["text"]
+    assert server.requests == []
+    assert not call_tool(server, tool, **arguments).get("isError")
+    assert len(server.requests) == 1
+
+
 def test_every_tool_describes_itself(server):
     tools = {tool["name"]: tool for tool in call_mcp(server, "tools/list", {})["tools"]}
     blocks = tools["tsuzunowa_agent_append_blocks"]["description"]
