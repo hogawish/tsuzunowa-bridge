@@ -113,13 +113,36 @@ offsets, and handles the server's returned Location within the Bridge endpoint.
 On interrupted uploads, resume using HEAD and the observed offset. A pending
 upload can be cancelled and restarted against the same file ID.
 
+On servers supporting rich content, an Agent key with write access can also
+write formatted bodies and databases:
+
+| MCP tool | REST route below `/agent/v1/workspaces/{workspace_id}/nodes/{node_id}` |
+| --- | --- |
+| `tsuzunowa_agent_append_blocks` | `POST /body/blocks` |
+| `tsuzunowa_agent_replace_blocks`, `tsuzunowa_agent_delete_blocks` | `PATCH /body/blocks` |
+| `tsuzunowa_agent_replace_body` | `PUT /body/blocks` |
+| `tsuzunowa_agent_create_database` | `POST /databases` |
+| `tsuzunowa_agent_create_records` | `POST /records` |
+| `tsuzunowa_agent_set_record_values` | `PATCH /values` |
+| `tsuzunowa_agent_list_views`, `tsuzunowa_agent_create_view` | `GET /views`, `POST /views` |
+
+The tool descriptions show the format with examples, and the server's
+`docs/agent-api-keys.md` lists the rules and limits. A caller never supplies
+block IDs or order values, and names columns and options by their names. The
+server checks a request as a whole: a 422 response names the part to correct
+and means that nothing was written. A 409 response means to read again. If the
+server has no such route yet, the response says to update it; every other tool
+keeps working with that server. The Bridge itself refuses a misspelled argument
+of any Agent tool, and a misspelled top-level name in the write requests above,
+before anything is sent.
+
 After the file is Ready, use `tsuzunowa_agent_append_file` or
 `POST /agent/v1/workspaces/{workspace_id}/nodes/{document_id}/body/files`
 with the returned direct child file ID and the document's observed revision
 (null for a new body). The content key needs a live write grant and the
 server enforces owner and file version restrictions. Read the body and
-downloaded bytes to verify the saved attachment. Arbitrary block mutation
-and attachment deletion still require their supported legacy operations.
+downloaded bytes to verify the saved attachment. Attachment deletion still
+requires its supported legacy operation.
 
 A separately issued `tzn_manage_` key provides access administration. It
 may be restricted to a Workspace or delegated by a configured server operator
