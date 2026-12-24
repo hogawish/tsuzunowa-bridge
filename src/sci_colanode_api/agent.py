@@ -9,12 +9,13 @@ import re
 import secrets
 import time
 from contextvars import ContextVar
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from sci_colanode_api import __version__
@@ -79,6 +80,38 @@ def _check_status(status: int) -> None:
     raise HTTPException(status, "Agent server rejected the operation")
 
 
+class ExplainedError(HTTPException):
+    """A refusal whose detail tells the caller what to do next."""
+
+
+def _text(value, limit: int) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def _check_response(response: httpx.Response) -> None:
+    """Pass on what the server says about a request that can be corrected."""
+    status = response.status_code
+    if status in {404, 409, 422}:
+        try:
+            answer = response.json()
+        except ValueError:
+            answer = None
+        answer = answer if isinstance(answer, dict) else {}
+        message = _text(answer.get("message"), 300)
+        # A server without the route answers for itself; one that has it and
+        # hides the target uses another message.
+        if status == 404 and message.startswith("Route "):
+            raise ExplainedError(404, "This Tsuzunowa server does not support the operation yet. Update the server")
+        if status == 409:
+            raise ExplainedError(409, "The content changed since it was read. Read it again and use its new revision")
+        errors = answer.get("errors")
+        if status == 422 and isinstance(errors, list):
+            reasons = [f"{_text(item.get('path'), 500)}: {_text(item.get('message'), 1000)}"
+                       for item in errors[:20] if isinstance(item, dict)]
+            raise ExplainedError(422, " ".join([message, *reasons]).strip())
+    _check_status(status)
+
+
 async def server_request(method: str, path: str, *, body=None, params=None, binary=False):
     client, url, headers = _client_and_url(path)
     try:
@@ -93,7 +126,7 @@ async def server_request(method: str, path: str, *, body=None, params=None, bina
                         data.extend(chunk)
                     return bytes(data)
             result = await client.request(method, url, headers=headers, json=body, params=params)
-            _check_status(result.status_code)
+            _check_response(result)
             return {} if result.status_code == 204 else result.json()
     except httpx.HTTPError:
         raise HTTPException(502, "Agent server unavailable") from None
@@ -136,6 +169,44 @@ class RenameBody(BaseModel):
 class ParagraphBody(BaseModel):
     text: str
     expectedRevision: str
+
+
+class InsertBlocks(BaseModel):
+    expectedRevision: str | None
+    blocks: list[dict[str, Any]]
+    after: str = "end"
+
+
+class ReplaceBlocks(BaseModel):
+    expectedRevision: str
+    blocks: list[dict[str, Any]]
+    firstBlockId: str
+    lastBlockId: str | None = None
+
+
+class OverwriteBody(BaseModel):
+    expectedRevision: str
+    blocks: list[dict[str, Any]]
+
+
+class DatabaseCreate(BaseModel):
+    name: str
+    fields: list[dict[str, Any]] = Field(default_factory=list)
+    views: list[dict[str, Any]] | None = None
+
+
+class RecordsCreate(BaseModel):
+    records: list[dict[str, Any]]
+
+
+class RecordValues(BaseModel):
+    expectedRevision: str
+    name: str | None = None
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class ViewCreate(BaseModel):
+    view: dict[str, Any]
 
 
 class FileCreate(BaseModel):
@@ -197,6 +268,58 @@ async def create_file(workspace_id: str, node_id: str, body: FileCreate):
 async def append_file(workspace_id: str, node_id: str, body: FileAppend):
     _id(body.fileId)
     return await server_request("POST", _node(workspace_id, node_id) + "/body/files", body=body.model_dump())
+
+
+# The server checks blocks, columns, values and views, and says which part of
+# them is wrong. A second set of rules here would only drift from that one.
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/body/blocks")
+async def insert_blocks(workspace_id: str, node_id: str, body: InsertBlocks):
+    return await server_request("POST", _node(workspace_id, node_id) + "/body/blocks", body=body.model_dump())
+
+
+@router.patch("/workspaces/{workspace_id}/nodes/{node_id}/body/blocks")
+async def replace_blocks(workspace_id: str, node_id: str, body: ReplaceBlocks):
+    value = body.model_dump()
+    if body.lastBlockId is None:
+        del value["lastBlockId"]
+    return await server_request("PATCH", _node(workspace_id, node_id) + "/body/blocks", body=value)
+
+
+@router.put("/workspaces/{workspace_id}/nodes/{node_id}/body/blocks")
+async def overwrite_body(workspace_id: str, node_id: str, body: OverwriteBody):
+    return await server_request("PUT", _node(workspace_id, node_id) + "/body/blocks", body=body.model_dump())
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/databases")
+async def create_database(workspace_id: str, node_id: str, body: DatabaseCreate):
+    value = body.model_dump()
+    if body.views is None:
+        del value["views"]
+    return await server_request("POST", _node(workspace_id, node_id) + "/databases", body=value)
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/records")
+async def create_records(workspace_id: str, node_id: str, body: RecordsCreate):
+    return await server_request("POST", _node(workspace_id, node_id) + "/records", body=body.model_dump())
+
+
+@router.patch("/workspaces/{workspace_id}/nodes/{node_id}/values")
+async def set_record_values(workspace_id: str, node_id: str, body: RecordValues):
+    # A null among the values empties that cell, so only the name is left out.
+    value = body.model_dump()
+    if body.name is None:
+        del value["name"]
+    return await server_request("PATCH", _node(workspace_id, node_id) + "/values", body=value)
+
+
+@router.get("/workspaces/{workspace_id}/nodes/{node_id}/views")
+async def list_views(workspace_id: str, node_id: str):
+    return await server_request("GET", _node(workspace_id, node_id) + "/views")
+
+
+@router.post("/workspaces/{workspace_id}/nodes/{node_id}/views")
+async def create_view(workspace_id: str, node_id: str, body: ViewCreate):
+    return await server_request("POST", _node(workspace_id, node_id) + "/views", body=body.model_dump())
 
 
 async def _tus_request(method: str, path: str, incoming_headers, content=None):
@@ -438,7 +561,8 @@ def create_agent_mcp() -> MCPServer:
         try:
             value = await operation
         except HTTPException as exc:
-            raise ValueError(f"Agent operation denied or unavailable ({exc.status_code})") from None
+            reason = f": {exc.detail}" if isinstance(exc, ExplainedError) else ""
+            raise ToolError(f"Agent operation denied or unavailable ({exc.status_code}){reason}") from None
         return json.dumps(value, ensure_ascii=False)
 
     @mcp.tool()
@@ -493,7 +617,7 @@ def create_agent_mcp() -> MCPServer:
 
     @mcp.tool()
     async def tsuzunowa_agent_get_body(workspace_id: str, node_id: str) -> str:
-        """Read a Page or Record body and its revision from the server."""
+        """Read a Page or Record body and its revision from the server. Blocks refer to their parent by parentId and are ordered by index. omittedBlocks counts blocks, such as links to pages, that this key is not shown."""
         return await result(read_body(workspace_id, node_id))
 
     @mcp.tool()
@@ -503,6 +627,126 @@ def create_agent_mcp() -> MCPServer:
         """Append text to a Page or Record at its observed revision."""
         return await result(append_body(workspace_id, node_id,
                                        AppendBody(expectedRevision=expected_revision, text=text)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_append_blocks(
+        workspace_id: str, node_id: str, blocks: list[dict[str, Any]],
+        expected_revision: str | None, after: str = "end"
+    ) -> str:
+        """Add formatted blocks to a Page or Record in one step. The server assigns IDs and order, and writes nothing if any part is wrong.
+
+        expected_revision: the revision from get_body, or null if the body has none yet.
+        after: "end" (default), "start", or the ID of the block to insert after.
+
+        Every block is an object with a "type":
+        - paragraph, heading1, heading2, heading3: {"type":"heading1","text":TEXT}
+        - bulletList, orderedList: {"type":"bulletList","items":[TEXT or {"text":TEXT,"children":[BLOCK]}]}; orderedList also takes "start"
+        - taskList: {"type":"taskList","items":[{"text":TEXT,"checked":true}]}
+        - blockquote: {"type":"blockquote","text":TEXT,"children":[BLOCK]}
+        - container (a colored box): {"type":"container","icon":"💡","background":"blue","text":TEXT,"children":[BLOCK]}
+        - toggle: {"type":"toggle","text":TEXT,"headingLevel":2,"children":[BLOCK]}
+        - horizontalRule: {"type":"horizontalRule"}
+        - codeBlock: {"type":"codeBlock","code":"x = 1","language":"python"}
+        - table: {"type":"table","headerRow":true,"headerColumn":false,"rows":[[TEXT or {"text":TEXT,"background":"gray"}]]}
+        - columnList (2 to 6 columns): {"type":"columnList","columns":[[BLOCK],[BLOCK]]}
+        - database (shows an existing database in the page): {"type":"database","databaseId":"...","viewId":"..."}; viewId is optional
+
+        TEXT is a string, or a list that mixes strings and formatted parts:
+        ["See ",{"text":"this","bold":true,"italic":true,"underline":true,"strike":true,"link":"https://example.com","color":"red","background":"yellow"},{"text":"x","code":true}]
+        Colors: gray, orange, yellow, green, blue, purple, pink, red; also black and navy for text, brown for a container.
+        paragraph, headings, blockquote, toggle and list items also take "background".
+
+        Returns the new revision and blockIds. One request holds up to 3000 blocks (table rows, cells and their text count too) and 200000 characters.
+        """
+        return await result(insert_blocks(workspace_id, node_id, InsertBlocks(
+            expectedRevision=expected_revision, blocks=blocks, after=after)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_replace_blocks(
+        workspace_id: str, node_id: str, first_block_id: str, blocks: list[dict[str, Any]],
+        expected_revision: str, last_block_id: str | None = None
+    ) -> str:
+        """Replace one block, or the blocks from first_block_id to last_block_id, together with everything nested in them. Both must have the same parent. Take the IDs from get_body. blocks has the format of tsuzunowa_agent_append_blocks. Other blocks stay as they are."""
+        if not blocks:
+            raise ToolError("Give at least one block, or use tsuzunowa_agent_delete_blocks")
+        return await result(replace_blocks(workspace_id, node_id, ReplaceBlocks(
+            expectedRevision=expected_revision, blocks=blocks,
+            firstBlockId=first_block_id, lastBlockId=last_block_id)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_delete_blocks(
+        workspace_id: str, node_id: str, first_block_id: str,
+        expected_revision: str, last_block_id: str | None = None
+    ) -> str:
+        """Delete one block, or the blocks from first_block_id to last_block_id, together with everything nested in them. A deleted database block only leaves the page; the database and its rows stay."""
+        return await result(replace_blocks(workspace_id, node_id, ReplaceBlocks(
+            expectedRevision=expected_revision, blocks=[],
+            firstBlockId=first_block_id, lastBlockId=last_block_id)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_replace_body(
+        workspace_id: str, node_id: str, blocks: list[dict[str, Any]], expected_revision: str
+    ) -> str:
+        """Replace the whole body, including what people wrote and attached files. Prefer tsuzunowa_agent_replace_blocks for a part of it. blocks has the format of tsuzunowa_agent_append_blocks. The server refuses this if the body holds blocks that this key cannot read (see omittedBlocks of get_body)."""
+        return await result(overwrite_body(workspace_id, node_id, OverwriteBody(
+            expectedRevision=expected_revision, blocks=blocks)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_create_database(
+        workspace_id: str, parent_id: str, name: str, fields: list[dict[str, Any]],
+        views: list[dict[str, Any]] | None = None
+    ) -> str:
+        """Create a database with typed columns below a Space, Folder, Page or Record. Every row already has a title, so do not add a column for it.
+
+        fields: [{"type":"text","name":"Note"},{"type":"select","name":"Status","options":["Open",{"name":"Done","color":"green"}]}]
+        Types: text, number, boolean (a checkbox), date, url, email, phone, select, multi_select.
+        views: optional, in the format of tsuzunowa_agent_create_view. Without it the database gets one table.
+
+        Returns the IDs of the database, columns, options and views. To show the database inside a page, create it below that page and add a database block with tsuzunowa_agent_append_blocks.
+        """
+        return await result(create_database(workspace_id, parent_id, DatabaseCreate(
+            name=name, fields=fields, views=views)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_create_records(
+        workspace_id: str, database_id: str, records: list[dict[str, Any]]
+    ) -> str:
+        """Add 1 to 100 rows to a database. If any value is wrong, no row is added.
+
+        records: [{"name":"Row title","values":{"Hours":2.5,"Done":true,"Due":"2026-01-31","Site":"https://example.com","Status":"Open","Tags":["A","B"]}}]
+        Name each column, and each option of select and multi_select, by its name or ID. tsuzunowa_agent_get_node on the database lists them.
+        """
+        return await result(create_records(workspace_id, database_id, RecordsCreate(records=records)))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_set_record_values(
+        workspace_id: str, record_id: str, expected_revision: str,
+        values: dict[str, Any] | None = None, name: str | None = None
+    ) -> str:
+        """Change the values of one row, in the format of tsuzunowa_agent_create_records. null empties a cell; columns that are not given stay as they are. expected_revision is the revision from get_node of the record."""
+        return await result(set_record_values(workspace_id, record_id, RecordValues(
+            expectedRevision=expected_revision, name=name, values=values or {})))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_list_views(workspace_id: str, database_id: str) -> str:
+        """List the views of a database with their IDs and layouts."""
+        return await result(list_views(workspace_id, database_id))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_create_view(
+        workspace_id: str, database_id: str, view: dict[str, Any]
+    ) -> str:
+        """Add a view to a database. Name columns by name or ID; "name" is the row title in filters and sorts.
+
+        view: {"layout":"board","name":"By status","groupBy":"Status"}
+        Layouts: table, list, gallery; board needs "groupBy" (a select or multi_select column); calendar needs "dateField"; timeline needs "startField" and takes "endField", "scale" (day, week, month) and "groupBy".
+        Every layout also takes:
+        - "filters": {"match":"all","conditions":[{"field":"Status","operator":"is_in","value":["Open"]}]}; match is "all" or "any"
+        - "sorts": [{"field":"Due","direction":"asc"}]
+        - "visibleFields": ["Status","Due"]; the columns to show, in this order
+        Operators: text, url, email, phone and the title: is_equal_to, is_not_equal_to, contains, does_not_contain. number: is_equal_to, is_not_equal_to, is_greater_than, is_less_than, is_greater_than_or_equal_to, is_less_than_or_equal_to. date: is_equal_to, is_not_equal_to, is_after, is_before, is_on_or_after, is_on_or_before. select and multi_select: is_in, is_not_in. All of these also have is_empty and is_not_empty. boolean: is_true, is_false.
+        """
+        return await result(create_view(workspace_id, database_id, ViewCreate(view=view)))
 
     @mcp.tool()
     async def tsuzunowa_agent_search(workspace_id: str, q: str, after: str | None = None) -> str:
