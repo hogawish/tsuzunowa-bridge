@@ -123,8 +123,16 @@ write formatted bodies and databases:
 | `tsuzunowa_agent_replace_body` | `PUT /body/blocks` |
 | `tsuzunowa_agent_create_database` | `POST /databases` |
 | `tsuzunowa_agent_create_records` | `POST /records` |
+| `tsuzunowa_agent_list_records` | `GET /records` |
+| `tsuzunowa_agent_update_records` | `PATCH /records` |
 | `tsuzunowa_agent_set_record_values` | `PATCH /values` |
 | `tsuzunowa_agent_list_views`, `tsuzunowa_agent_create_view` | `GET /views`, `POST /views` |
+
+Use `tsuzunowa_agent_list_records` and `tsuzunowa_agent_update_records` for
+more than one row. Each handles up to 100 rows in one request. An update is
+checked row by row: rows that somebody else changed are left alone and named in
+the answer, and the others are written. When a key has made too many requests,
+the response says how many seconds to wait.
 
 The tool descriptions show the format with examples, and the server's
 `docs/agent-api-keys.md` lists the rules and limits. A caller never supplies
