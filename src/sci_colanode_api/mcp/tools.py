@@ -26,6 +26,15 @@ def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=str)
 
 
+def _record_fields(value: dict[str, Any] | str | None) -> dict[str, Any] | None:
+    if not isinstance(value, str):
+        return value
+    fields = json.loads(value) if value else None
+    if fields is not None and not isinstance(fields, dict):
+        raise ValueError("fields_json must be a JSON object")
+    return fields
+
+
 def create_mcp() -> MCPServer:
     mcp = MCPServer(name="Tsuzunowa Bridge", version=__version__)
 
@@ -125,24 +134,24 @@ def create_mcp() -> MCPServer:
     async def colanode_create_record(
         database_id: str,
         name: str,
-        fields_json: str | None = None,
+        fields_json: dict[str, Any] | str | None = None,
     ) -> str:
-        """Create a record. fields_json is a JSON object of fieldName/fieldId -> value."""
+        """Create a record. fields_json maps field names or IDs to values as an object or JSON string."""
         await ensure_sidecar()
         await get_sidecar().ensure_auth()
-        fields = json.loads(fields_json) if fields_json else None
+        fields = _record_fields(fields_json)
         return _json(await records.create_record(database_id, name, fields))
 
     @mcp.tool()
     async def colanode_update_record(
         record_id: str,
         name: str | None = None,
-        fields_json: str | None = None,
+        fields_json: dict[str, Any] | str | None = None,
     ) -> str:
-        """Update a record name and/or fields (partial). fields_json is JSON object."""
+        """Update a record name and/or fields (partial). fields_json accepts an object or JSON string."""
         await ensure_sidecar()
         await get_sidecar().ensure_auth()
-        fields = json.loads(fields_json) if fields_json else None
+        fields = _record_fields(fields_json)
         return _json(await records.update_record(record_id, name=name, fields=fields))
 
     @mcp.tool()
