@@ -24,6 +24,7 @@ def server(monkeypatch):
 
     state = Server()
     state.requests = []
+    state.params = []
 
     class Client:
         def __init__(self, **kwargs):
@@ -39,6 +40,7 @@ def server(monkeypatch):
         async def request(self, method, url, *, headers, json, params):
             assert headers == {"Authorization": BEARER}
             state.requests.append((method, url, json))
+            state.params.append(params)
             return state.answer
 
     monkeypatch.setenv("AGENT_ONLY", "true")
@@ -72,6 +74,8 @@ VIEW = {"layout": "board", "name": "Board", "groupBy": "Status"}
 FIELDS = [{"type": "select", "name": "Status", "options": ["Open"]}]
 RECORDS = [{"name": "Row", "values": {"Hours": 2.5, "Done": True, "Tags": ["A"], "Due": None}}]
 
+UPDATES = [{"id": BLOCK, "expectedRevision": "1", "values": {"Due": None, "Hours": 1}}]
+
 
 @pytest.mark.parametrize("tool, arguments, expected", [
     ("append_blocks", {"node_id": NODE, "blocks": BLOCKS, "expected_revision": None},
@@ -91,6 +95,9 @@ RECORDS = [{"name": "Row", "values": {"Hours": 2.5, "Done": True, "Tags": ["A"],
      ("POST", "/databases", {"name": "Work", "fields": FIELDS, "views": [VIEW]})),
     ("create_records", {"database_id": NODE, "records": RECORDS},
      ("POST", "/records", {"records": RECORDS})),
+    ("update_records", {"database_id": NODE, "records": UPDATES},
+     ("PATCH", "/records", {"records": UPDATES})),
+    ("list_records", {"database_id": NODE}, ("GET", "/records", None)),
     ("set_record_values", {"record_id": NODE, "expected_revision": "1", "values": {"Due": None, "Hours": 1}},
      ("PATCH", "/values", {"expectedRevision": "1", "values": {"Due": None, "Hours": 1}})),
     ("create_view", {"database_id": NODE, "view": VIEW}, ("POST", "/views", {"view": VIEW})),
@@ -107,6 +114,29 @@ def test_tools_and_rest_send_the_same_request(server, tool, arguments, expected)
         headers={"Authorization": BEARER}, json=body)
     assert rest.status_code == 200
     assert server.requests == [(method, PREFIX + path, body)] * 2
+
+
+def test_rows_are_read_in_pages(server):
+    assert not call_tool(server, "list_records", database_id=NODE, after=BLOCK, limit=5,
+                         include_archived=True).get("isError")
+    assert not call_tool(server, "list_records", database_id=NODE).get("isError")
+    assert server.params == [{"after": BLOCK, "limit": 5, "includeArchived": "true"}, {}]
+    assert call_tool(server, "list_records", database_id=NODE, after="../x")["isError"] is True
+    assert len(server.requests) == 2
+
+
+def test_too_many_requests_say_how_long_to_wait(server):
+    server.answer = httpx.Response(429, json={"message": "x"}, headers={"Retry-After": "41"})
+    refused = call_tool(server, "list_records", database_id=NODE)
+    assert refused["isError"] is True
+    assert "Wait 41 seconds" in refused["content"][0]["text"]
+    rest = server.client.get(f"/agent/v1/workspaces/{WORKSPACE}/nodes/{NODE}/records",
+                             headers={"Authorization": BEARER})
+    assert (rest.status_code, rest.headers["Retry-After"]) == (429, "41")
+
+    server.answer = httpx.Response(429, headers={"Retry-After": "soon <b>"})
+    refused = call_tool(server, "list_records", database_id=NODE)["content"][0]["text"]
+    assert "(429)" in refused and "soon" not in refused
 
 
 def test_a_correctable_refusal_says_what_to_correct(server):

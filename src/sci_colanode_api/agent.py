@@ -91,6 +91,10 @@ def _text(value, limit: int) -> str:
 def _check_response(response: httpx.Response) -> None:
     """Pass on what the server says about a request that can be corrected."""
     status = response.status_code
+    wait = response.headers.get("Retry-After", "")
+    if status == 429 and re.fullmatch(r"[0-9]{1,5}", wait):
+        raise ExplainedError(429, f"Too many requests. Nothing was done. Wait {wait} seconds and send it again",
+                             headers={"Retry-After": wait})
     if status in {404, 409, 422}:
         try:
             answer = response.json()
@@ -211,6 +215,10 @@ class RecordValues(StrictBody):
     values: dict[str, Any] = Field(default_factory=dict)
 
 
+class RecordsUpdate(StrictBody):
+    records: list[dict[str, Any]]
+
+
 class ViewCreate(StrictBody):
     view: dict[str, Any]
 
@@ -307,6 +315,20 @@ async def create_database(workspace_id: str, node_id: str, body: DatabaseCreate)
 @router.post("/workspaces/{workspace_id}/nodes/{node_id}/records")
 async def create_records(workspace_id: str, node_id: str, body: RecordsCreate):
     return await server_request("POST", _node(workspace_id, node_id) + "/records", body=body.model_dump())
+
+
+@router.get("/workspaces/{workspace_id}/nodes/{node_id}/records")
+async def list_records(workspace_id: str, node_id: str, after: str | None = None,
+                       limit: int | None = None, includeArchived: bool = False):
+    params = {"after": _id(after) if after else None, "limit": limit,
+              "includeArchived": "true" if includeArchived else None}
+    return await server_request("GET", _node(workspace_id, node_id) + "/records",
+                                params={key: value for key, value in params.items() if value is not None})
+
+
+@router.patch("/workspaces/{workspace_id}/nodes/{node_id}/records")
+async def update_records(workspace_id: str, node_id: str, body: RecordsUpdate):
+    return await server_request("PATCH", _node(workspace_id, node_id) + "/records", body=body.model_dump())
 
 
 @router.patch("/workspaces/{workspace_id}/nodes/{node_id}/values")
@@ -627,12 +649,12 @@ def create_agent_mcp() -> MCPServer:
 
     @mcp.tool()
     async def tsuzunowa_agent_get_node(workspace_id: str, node_id: str) -> str:
-        """Read one node's metadata."""
+        """Read one node's metadata, with the columns of a database and the values of a record. For more than one row of a database use tsuzunowa_agent_list_records."""
         return await result(node(workspace_id, node_id))
 
     @mcp.tool()
     async def tsuzunowa_agent_list_children(workspace_id: str, node_id: str, after: str | None = None) -> str:
-        """Read a page of children. Each target is authorized on the server."""
+        """Read a page of children. Each target is authorized on the server. For the rows of a database use tsuzunowa_agent_list_records, which has their values and revisions as well."""
         return await result(children(workspace_id, node_id, after))
 
     @mcp.tool()
@@ -739,11 +761,42 @@ def create_agent_mcp() -> MCPServer:
         return await result(create_records(workspace_id, database_id, RecordsCreate(records=records)))
 
     @mcp.tool()
+    async def tsuzunowa_agent_list_records(
+        workspace_id: str, database_id: str, after: str | None = None,
+        limit: int | None = None, include_archived: bool = False
+    ) -> str:
+        """Read up to 100 rows of a database at once, each with its name, revision and values. Use this instead of reading rows one by one.
+
+        If nextCursor is not null, there are more rows: call again with it as after. A page can have fewer rows than limit when they are large.
+        fields has the values by column ID, and select values by option ID. tsuzunowa_agent_get_node on the database lists the names.
+        """
+        return await result(list_records(workspace_id, database_id, after, limit, include_archived))
+
+    @mcp.tool()
+    async def tsuzunowa_agent_update_records(
+        workspace_id: str, database_id: str, records: list[dict[str, Any]]
+    ) -> str:
+        """Change 1 to 100 rows of one database at once. Use this instead of changing rows one by one, and send several calls for more rows.
+
+        records: [{"id":"<row ID>","expectedRevision":"12","values":{"Status":"Done","Due":null}},{"id":"<row ID>","expectedRevision":"15","name":"New title"}]
+        values are in the format of tsuzunowa_agent_create_records, so a date is "2026-01-31". null empties a cell; columns that are not given stay as they are. expectedRevision is the revision from tsuzunowa_agent_list_records.
+
+        The answer has a status for each row, in the same order. Check it, as some rows can be written and others not:
+        - updated: written. revision is the new one.
+        - unchanged: the row already has these values.
+        - conflict: somebody changed the row after it was read. It was not written. Read it again and decide whether the change is still right.
+        - archived: not written. It has to be restored in the app first.
+        - unavailable: not a row of this database, or this key cannot change it.
+        If a column, option or value is wrong, the call fails and no row is written. After a lost answer it is safe to send the same call again.
+        """
+        return await result(update_records(workspace_id, database_id, RecordsUpdate(records=records)))
+
+    @mcp.tool()
     async def tsuzunowa_agent_set_record_values(
         workspace_id: str, record_id: str, expected_revision: str,
         values: dict[str, Any] | None = None, name: str | None = None
     ) -> str:
-        """Change the values of one row, in the format of tsuzunowa_agent_create_records. null empties a cell; columns that are not given stay as they are. expected_revision is the revision from get_node of the record."""
+        """Change the values of one row, in the format of tsuzunowa_agent_create_records. For more than one row use tsuzunowa_agent_update_records. null empties a cell; columns that are not given stay as they are. expected_revision is the revision from get_node of the record."""
         return await result(set_record_values(workspace_id, record_id, RecordValues(
             expectedRevision=expected_revision, name=name, values=values or {})))
 
