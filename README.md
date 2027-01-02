@@ -82,7 +82,8 @@ current Workspace scopes before choosing a content target.
 Available tools list Spaces, node metadata and children, Page/Record bodies,
 search, download files, append text and update record text fields. Append and
 record edit require the current observed revision. A 409 response means to
-reread and decide whether to retry. Content already delivered to a caller
+reread and decide whether to retry, unless it says `"locked": true`: then a
+person has to unlock the page or record in the app first. Content already delivered to a caller
 cannot be recalled by revocation.
 
 On servers supporting Agent provisioning, Account settings also offers explicit
@@ -130,15 +131,16 @@ write formatted bodies and databases:
 
 Use `tsuzunowa_agent_list_records` and `tsuzunowa_agent_update_records` for
 more than one row. Each handles up to 100 rows in one request. An update is
-checked row by row: rows that somebody else changed are left alone and named in
-the answer, and the others are written. When a key has made too many requests,
+checked row by row: rows that somebody else changed, or that are locked, are
+left alone and named in the answer, and the others are written. When a key has made too many requests,
 the response says how many seconds to wait.
 
 The tool descriptions show the format with examples, and the server's
 `docs/agent-api-keys.md` lists the rules and limits. A caller never supplies
 block IDs or order values, and names columns and options by their names. The
 server checks a request as a whole: a 422 response names the part to correct
-and means that nothing was written. A 409 response means to read again. If the
+and means that nothing was written. A 409 response means to read again, or with
+`"locked": true` that the page or record has to be unlocked first. If the
 server has no such route yet, the response says to update it; every other tool
 keeps working with that server. The Bridge itself refuses a misspelled argument
 of any Agent tool, and a misspelled top-level name in the write requests above,
