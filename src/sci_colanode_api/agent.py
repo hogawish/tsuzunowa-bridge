@@ -84,6 +84,14 @@ class ExplainedError(HTTPException):
     """A refusal whose detail tells the caller what to do next."""
 
 
+class LockedError(ExplainedError):
+    """Somebody locked the target in the app, so trying again cannot help."""
+
+    def __init__(self):
+        super().__init__(409, "Nothing was written. This page or record is locked. Sending it again does not help. "
+                              "Ask a person who can edit it to unlock it in the app, then read it again before writing")
+
+
 def _text(value, limit: int) -> str:
     return value[:limit] if isinstance(value, str) else ""
 
@@ -107,6 +115,9 @@ def _check_response(response: httpx.Response) -> None:
         if status == 404 and message.startswith("Route "):
             raise ExplainedError(404, "This Tsuzunowa server does not support the operation yet. Update the server")
         if status == 409:
+            # A server that does not know locks leaves this out.
+            if answer.get("locked") is True:
+                raise LockedError()
             raise ExplainedError(409, "The content changed since it was read. Read it again and use its new revision")
         errors = answer.get("errors")
         if status == 422 and isinstance(errors, list):
@@ -785,6 +796,7 @@ def create_agent_mcp() -> MCPServer:
         - updated: written. revision is the new one.
         - unchanged: the row already has these values.
         - conflict: somebody changed the row after it was read. It was not written. Read it again and decide whether the change is still right.
+        - locked: not written, and sending it again does not help. Ask a person who can edit the row to unlock it in the app first.
         - archived: not written. It has to be restored in the app first.
         - unavailable: not a row of this database, or this key cannot change it.
         If a column, option or value is wrong, the call fails and no row is written. After a lost answer it is safe to send the same call again.

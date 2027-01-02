@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from sci_colanode_api.agent import AgentAuthMiddleware, create_agent_mcp, router as agent_router
+from sci_colanode_api.agent import AgentAuthMiddleware, LockedError, create_agent_mcp, router as agent_router
 from sci_colanode_api.api.admin_routes import router as admin_router
 from sci_colanode_api.api.middleware import AccountAuthMiddleware
 from sci_colanode_api.api.routes import router
@@ -88,6 +88,10 @@ def create_app() -> FastAPI:
             for error in exc.errors()
         ]
         return JSONResponse({"detail": errors}, status_code=422)
+
+    @app.exception_handler(LockedError)
+    async def locked_error(_request, exc: LockedError) -> JSONResponse:
+        return JSONResponse({"detail": exc.detail, "locked": True}, status_code=exc.status_code)
 
     @app.get("/")
     async def root() -> dict[str, str]:
